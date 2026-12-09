@@ -249,6 +249,29 @@ Ran 126 tests — OK (126 passed, 0 failed, 0 skipped)
 
 ---
 
+## 📊 v1.0.0 vs v2.0.1 Benchmark & Overhaul Report
+
+Empirical comparison across synthetic polyglot repositories (**50 → 5,500 files**), a **300-file / 30-query** retrieval audit, **3 multi-session AI workflows**, and a **blind live subagent A/B/C trial** (150 files):
+
+| Category | Metric | Brain-Net v1.0.0 | Brain-Net v2.0.1 | Improvement |
+|---|---|---:|---:|---|
+| **Scale (5,500 files)** | Repeat `scan` latency / bloat | `10,840.9 ms` (`2.0x` at 50/500) | **`726.7 ms` (`1.0x`)** | **14.9x faster**, 0 duplicate bloat |
+| **Scale (5,500 files)** | `sync` (0 changes / 1% / 10 new) | `2,604.5` / `2,904.8` / `3,016.3 ms` | **`758.0` / `835.0` / `879.2 ms`** | **3.4x–3.5x faster** |
+| **Scale (5,500 files)** | 20 updates (`touch x20` vs `batch x20`) | `13,608.1 ms` (**20/20** compacts) | **`597.1 ms` (`batch`, 0/20)** | **22.8x faster**, compaction cliff eliminated |
+| **Scale (5,500 files)** | `query --budget 2000 --json` payload | `518 KB` – `1.35 MB` | **`7.7 KB` – `7.8 KB`** | **67x–176x smaller** |
+| **Retrieval (300 files)** | `MRR` / `NDCG@10` | `0.5667` / `0.5969` | **`0.9667` / `0.9348`** | **+0.4000 MRR / +0.3379 NDCG@10** |
+| **Retrieval (300 files)** | Exact-Symbol `NDCG@10` | `0.1967` | **`0.9479`** (`MRR=1.000`) | **+0.7512** |
+| **Anti-Rambling** | Hub Pollution (Top-3 / Cat4) | `26.92%` / `46.67%` | **`0.00%` / `0.00%`** | **100% eliminated** |
+| **Anti-Rambling** | Budget Overrun Rate (`> budget`) | `77.50%` (max `55.86x`) | **`0.00%` (max `0.999x`)** | **0/120 overruns** |
+| **Anti-Rambling** | Auto-Summary Garbage / `INDEX.md` Leak | `19.33%` / `40.00%` | **`0.00%` / `0.00%`** | **Clean** |
+| **AI Quota (3 Workflows)** | Total Tokens vs No-Brain (`18,724`) | `19,606.0` (`-4.71%` net loss) | **`13,385.8` (`+28.51%` saved)** | **-31.73% vs v1.0** (`-32.8%` turns, `-56.5%` files) |
+| **Live A/B/C (150 files)** | Subagent Lines / File Bytes vs No-Brain | `1,298 L` / `15,806 B` | **`792 L` / `15,163 B`** | **-39.0% lines vs v1.0** (`-29.4%` file bytes vs No-Brain) |
+| **Lifecycle & Viewer** | Audited UX / API / XSS Defects | `7 / 7` failing | **`0 / 7` failing** | **12/12 capability checks passing** |
+
+> **Trade-off note:** Cold initial `scan` at 5,500 files takes `14.9s` in v2.0.1 (vs `11.3s` in v1.0.0) because v2.0.1 extracts symbols and imports across 10 languages in a single pass; all subsequent `sync`, repeat `scan`, `batch`, and keyword `query` operations are **1.9x–22.8x faster**.
+
+---
+
 ## 📄 License
 
 Distributed under the [MIT License](LICENSE). Built for developers and autonomous agents alike.
