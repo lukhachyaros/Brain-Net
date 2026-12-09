@@ -28,6 +28,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
+import http.server
+import io
 import json
 import os
 from pathlib import Path
@@ -39,6 +42,9 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 import unittest
+from unittest import mock
+import urllib.parse
+import urllib.request
 
 # Resolve path to brain.py
 BRAIN_PY = Path(__file__).resolve().parent.parent / "project-brain" / "scripts" / "brain.py"
@@ -1393,6 +1399,997 @@ class TestLint(BaseBrainTestCase):
         data = json.loads(res.stdout)
         self.assertTrue(data["clean"])
         self.assertEqual(data["issue_count"], 0)
+
+
+# ============================================================================
+# 13. v2.0 STORAGE, COMPACTION CLIFF & CACHE TESTS
+# ============================================================================
+
+class TestStorageAndLockingV2(BaseBrainTestCase):
+    """Tests for v2.0 bloat-based compaction, .cache.json, and read-only lock handling."""
+
+    def test_no_compaction_cliff_above_5000_unique_nodes(self) -> None:
+        self.storage.ensure_brain_dir()
+        base_nodes = [
+            brain.Node(id=f"concept:u{i:04d}", type="concept", title=f"Unique {i}", summary=f"Desc {i}")
+            for i in range(brain.COMPACT_THRESHOLD + 120)
+        ]
+        self.storage.append_nodes(base_nodes)
+        lines_before = sum(1 for ln in self.storage.nodes_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+        self.assertEqual(lines_before, brain.COMPACT_THRESHOLD + 120)
+
+        # Updating 1 node 5 times should NOT trigger full compaction on every append
+        for step in range(5):
+            self.storage.append_node(
+                brain.Node(id="concept:u0000", type="concept", title="Unique 0", summary=f"Updated {step}")
+            )
+        lines_after = sum(1 for ln in self.storage.nodes_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+        self.assertEqual(lines_after, lines_before + 5)
+
+    def test_auto_compacts_when_excess_duplicates_cross_threshold(self) -> None:
+        self.storage.ensure_brain_dir()
+        unique_count = 4000
+        # Write 4000 unique + 1100 duplicate lines -> > 5000 lines AND >= 1000 excess
+        records = [
+            brain.Node(id=f"concept:n{i:04d}", type="concept", title=f"N{i}", summary="Base").to_dict()
+            for i in range(unique_count)
+        ] + [
+            brain.Node(id="concept:n0000", type="concept", title="N0", summary=f"Dup {j}").to_dict()
+            for j in range(1100)
+        ]
+        brain.atomic_write_jsonl(self.storage.nodes_path, records)
+
+        # One more append triggers locked compaction
+        self.storage.append_node(
+            brain.Node(id="concept:n0001", type="concept", title="N1", summary="Final")
+        )
+        lines_after = sum(1 for ln in self.storage.nodes_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+        self.assertEqual(lines_after, unique_count)
+
+    def test_no_compaction_cliff_above_5000_unique_edges(self) -> None:
+        self.storage.ensure_brain_dir()
+        edges = [
+            brain.Edge(src="n0", dst=f"n{i}", type="relates_to")
+            for i in range(1, brain.COMPACT_THRESHOLD + 80)
+        ]
+        self.storage.append_edges(edges)
+        lines_before = sum(1 for ln in self.storage.edges_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+        self.storage.append_edge(brain.Edge(src="n0", dst="n1", type="relates_to", weight=0.5))
+        lines_after = sum(1 for ln in self.storage.edges_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+        self.assertEqual(lines_after, lines_before + 1)
+
+    def test_cache_json_stores_graph_and_invalidates_on_external_jsonl_change(self) -> None:
+        self.storage.ensure_brain_dir()
+        n1 = brain.Node(id="file:a.py", type="file", title="a.py", path="a.py", summary="Mod A", symbols=["foo"])
+        n2 = brain.Node(id="file:b.py", type="file", title="b.py", path="b.py", summary="Mod B", symbols=["bar"])
+        e1 = brain.Edge(src="file:a.py", dst="file:b.py", type="imports")
+        self.storage.append_nodes([n1, n2])
+        self.storage.append_edge(e1)
+
+        cache = self.storage.load_cache()
+        self.assertIsNotNone(cache)
+        # v2.0.1 lean metadata-only cache: zero full graph / BM25 bloat
+        for heavy_key in ("nodes", "edges", "adj_out", "adj_in", "bm25"):
+            self.assertNotIn(heavy_key, cache)
+        for meta_key in ("nodes_sig", "nodes_raw_lines", "nodes_unique", "edges_sig", "edges_raw_lines", "edges_unique"):
+            self.assertIn(meta_key, cache)
+        self.assertEqual(cache["nodes_raw_lines"], 2)
+        self.assertEqual(cache["nodes_unique"], 2)
+        self.assertEqual(cache["edges_raw_lines"], 1)
+        self.assertEqual(cache["edges_unique"], 1)
+
+        # Updating existing node increments raw_lines in O(1) while preserving unique count
+        self.storage.append_node(brain.Node(id="file:a.py", type="file", title="a.py", path="a.py", summary="Mod A2"))
+        cache2 = self.storage.load_cache()
+        self.assertEqual(cache2["nodes_raw_lines"], 3)
+        self.assertEqual(cache2["nodes_unique"], 2)
+
+        # External direct write to nodes.jsonl is immediately reflected by read_nodes()
+        time.sleep(0.02)
+        n3 = brain.Node(id="file:c.py", type="file", title="c.py", path="c.py", summary="External C")
+        brain.atomic_write_jsonl(self.storage.nodes_path, [n1.to_dict(), n2.to_dict(), n3.to_dict()])
+        loaded = self.storage.read_nodes()
+        self.assertIn("file:c.py", loaded)
+
+        # Read-only commands must never rewrite/recreate .cache.json
+        self.storage.cache_path.unlink(missing_ok=True)
+        self.run_cli("query", "External", "--json")
+        self.run_cli("context", "file:a.py", "--json")
+        self.run_cli("digest", "--json")
+        self.run_cli("lint", "--json")
+        self.assertFalse(self.storage.cache_path.exists())
+
+    def test_pure_read_does_not_rewrite_lock_metadata(self) -> None:
+        self.storage.ensure_brain_dir()
+        self.storage.append_node(brain.Node(id="concept:x", type="concept", title="X", summary="X sum"))
+        lock_text_before = self.storage.nodes_lock_path.read_text(encoding="utf-8")
+        self.assertIn("released=1", lock_text_before)
+
+        # Invalidate cache so read_nodes acquires shared lock and parses JSONL
+        self.storage.cache_path.unlink(missing_ok=True)
+        nodes = self.storage.read_nodes()
+        self.assertIn("concept:x", nodes)
+        lock_text_after = self.storage.nodes_lock_path.read_text(encoding="utf-8")
+        self.assertEqual(lock_text_before, lock_text_after)
+
+    def test_doctor_clean_after_write_lock_release_and_no_unbound_local(self) -> None:
+        self.run_cli("init", "--skip-bootstrap")
+        self.storage.append_node(brain.Node(id="concept:ok", type="concept", title="OK", summary="Fine"))
+        res = self.run_cli("doctor", "--json")
+        self.assertEqual(res.returncode, 0)
+        data = json.loads(res.stdout)
+        self.assertTrue(data["healthy"])
+
+        # Unreadable/directory path check should not raise UnboundLocalError
+        bad_dir = self.storage.edges_path
+        if bad_dir.exists():
+            bad_dir.unlink()
+        bad_dir.mkdir()
+        try:
+            res2 = self.run_cli("doctor", "--json")
+            data2 = json.loads(res2.stdout)
+            self.assertFalse(data2["healthy"])
+            self.assertIn("jsonl_syntax", [i["check"] for i in data2["issues"]])
+        finally:
+            bad_dir.rmdir()
+
+
+# ============================================================================
+# 14. v2.0 SCAN, SYNC & GITIGNORE TESTS
+# ============================================================================
+
+class TestScanSyncGitIgnoreV2(BaseBrainTestCase):
+    """Tests for incremental diff scan, stat-cached sync, resurrection, and deep gitignore."""
+
+    def test_repeat_scan_zero_bloat_and_prunes_removed_imports(self) -> None:
+        self.create_file("mod_a.py", '"""Mod A."""\nA = 1\n')
+        self.create_file("mod_b.py", '"""Mod B."""\nB = 2\n')
+        main_f = self.create_file("main.py", '"""Main."""\nimport mod_a\nimport mod_b\n')
+
+        self.run_cli("init", "--skip-bootstrap")
+        res1 = self.run_cli("scan", "--json")
+        self.assertEqual(res1.returncode, 0)
+        nodes_lines_1 = sum(1 for ln in self.storage.nodes_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+        edges_lines_1 = sum(1 for ln in self.storage.edges_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+
+        # Repeat scan with zero changes must append 0 lines
+        res2 = self.run_cli("scan", "--json")
+        self.assertEqual(res2.returncode, 0)
+        nodes_lines_2 = sum(1 for ln in self.storage.nodes_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+        edges_lines_2 = sum(1 for ln in self.storage.edges_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+        self.assertEqual(nodes_lines_1, nodes_lines_2)
+        self.assertEqual(edges_lines_1, edges_lines_2)
+
+        # Remove mod_a import and re-scan -> mod_a edge must be pruned
+        time.sleep(0.03)
+        main_f.write_text('"""Main."""\nimport mod_b\n', encoding="utf-8")
+        self.run_cli("scan", "--json")
+        active_edges = {(e.src, e.dst) for e in self.storage.read_edges() if e.type == "imports"}
+        self.assertNotIn(("file:main.py", "file:mod_a.py"), active_edges)
+        self.assertIn(("file:main.py", "file:mod_b.py"), active_edges)
+
+    def test_scan_marks_deleted_files_superseded(self) -> None:
+        target = self.create_file("temp_mod.py", '"""Temp."""\nX = 1\n')
+        self.run_cli("init", "--skip-bootstrap")
+        self.run_cli("scan")
+        target.unlink()
+        self.run_cli("scan")
+        nodes = self.storage.read_nodes()
+        self.assertEqual(nodes["file:temp_mod.py"].status, "superseded")
+
+    def test_sync_resurrects_deleted_file_and_extracts_imports_and_summary(self) -> None:
+        self.create_file("core.py", '"""Core helpers."""\nCORE = 1\n')
+        target = self.create_file("worker.py", '"""Initial worker."""\nimport core\n')
+        self.run_cli("init", "--skip-bootstrap")
+        self.run_cli("scan")
+
+        # Delete -> sync marks superseded
+        target.unlink()
+        res_del = json.loads(self.run_cli("sync", "--json").stdout)
+        self.assertIn("worker.py", res_del["deleted"])
+        self.assertEqual(self.storage.read_nodes()["file:worker.py"].status, "superseded")
+
+        # Recreate -> sync resurrects under `new` with needs_summary=True, clean summary, and imports
+        self.create_file("worker.py", '"""Initial worker."""\nimport core\n')
+        res_res = json.loads(self.run_cli("sync", "--json").stdout)
+        self.assertIn("worker.py", res_res["new"])
+        node = self.storage.read_nodes()["file:worker.py"]
+        self.assertEqual(node.status, "active")
+        self.assertTrue(node.needs_summary)
+        self.assertEqual(node.summary, "Initial worker.")
+        imps = [e.dst for e in self.storage.read_edges() if e.src == "file:worker.py" and e.type == "imports"]
+        self.assertIn("file:core.py", imps)
+
+    def test_gitignore_deep_defaults_nested_gitignore_and_bundle_js_kept(self) -> None:
+        self.create_file("src/app.js", "console.log('ok');\n")
+        self.create_file("frontend/bundle.js", "/* must not be ignored */\n")
+        self.create_file("packages/web/node_modules/pkg/index.js", "ignored\n")
+        self.create_file("sub/.test_tmp/junk.py", "ignored\n")
+        self.create_file("sub/.venv/lib/site.py", "ignored\n")
+        self.create_file("dist/app.min.js", "ignored\n")
+        self.create_file("dist/app.js.map", "ignored\n")
+        self.create_file("package-lock.json", "{}\n")
+        self.create_file("sub/.gitignore", "*.secret\n[!a].txt\n")
+        self.create_file("sub/keys.secret", "secret\n")
+        self.create_file("sub/b.txt", "ignored by [!a]\n")
+        self.create_file("sub/a.txt", "kept\n")
+
+        matcher = brain.GitIgnoreMatcher(self.project_root, extra_globs=brain.DEFAULT_IGNORE_GLOBS)
+        walked = {p.relative_to(self.project_root).as_posix() for p in matcher.walk_project_files()}
+
+        self.assertIn("src/app.js", walked)
+        self.assertIn("frontend/bundle.js", walked)
+        self.assertIn("sub/a.txt", walked)
+        self.assertNotIn("packages/web/node_modules/pkg/index.js", walked)
+        self.assertNotIn("sub/.test_tmp/junk.py", walked)
+        self.assertNotIn("sub/.venv/lib/site.py", walked)
+        self.assertNotIn("dist/app.min.js", walked)
+        self.assertNotIn("dist/app.js.map", walked)
+        self.assertNotIn("package-lock.json", walked)
+        self.assertNotIn("sub/keys.secret", walked)
+        self.assertNotIn("sub/b.txt", walked)
+
+    def test_dir_only_gitignore_rule_on_direct_file_path(self) -> None:
+        rule = brain.GitIgnoreRule("build/")
+        self.assertTrue(rule.matches("build", is_dir=True))
+        self.assertTrue(rule.matches("build/out.js", is_dir=False))
+        self.assertFalse(rule.matches("build", is_dir=False))
+
+    def test_mjs_cjs_htm_language_gate_and_binary_skip(self) -> None:
+        self.create_file("lib.mjs", "export const x = 1;\n")
+        self.create_file("util.cjs", "module.exports = {};\n")
+        entry = self.create_file("entry.mjs", "import { x } from './lib.mjs';\nconst u = require('./util.cjs');\n")
+        self.create_file("styles.css", "body {}\n")
+        page = self.create_file("index.htm", '<link rel="stylesheet" href="styles.css">\n')
+        img = self.create_file("logo.png", "not-actually-text")
+
+        cfg = brain.BrainConfig()
+        self.assertEqual(brain.extract_file_imports(entry, self.project_root, cfg), ["file:lib.mjs", "file:util.cjs"])
+        self.assertEqual(brain.extract_file_imports(page, self.project_root, cfg), ["file:styles.css"])
+        self.assertTrue(brain.is_binary_file(img))
+
+        cfg.languages["js"] = False
+        self.assertEqual(brain.extract_file_imports(entry, self.project_root, cfg), [])
+
+
+# ============================================================================
+# 15. v2.0 GO, RUST, JAVA, C# PARSERS & SYMBOL EXTRACTION TESTS
+# ============================================================================
+
+class TestParsersAndSymbolsV2(BaseBrainTestCase):
+    """Tests for Go, Rust, Java, C# import extractors and multi-language symbol extraction."""
+
+    def test_go_import_extractor_and_symbols(self) -> None:
+        self.create_file("go.mod", "module example.com/platform\n\ngo 1.22\n")
+        self.create_file("pkg/auth/jwt.go", "package auth\n\ntype JwtVerifier struct{}\nfunc VerifyToken(s string) bool { return true }\n")
+        handler = self.create_file(
+            "cmd/api/main.go",
+            'package main\n\nimport (\n\t"fmt"\n\t"example.com/platform/pkg/auth"\n)\n\nfunc ServeHttp() {}\n',
+        )
+        cfg = brain.BrainConfig()
+        imps = brain.extract_file_imports(handler, self.project_root, cfg)
+        self.assertEqual(imps, ["file:pkg/auth/jwt.go"])
+        syms = brain.extract_file_symbols(self.project_root / "pkg/auth/jwt.go")
+        self.assertIn("JwtVerifier", syms)
+        self.assertIn("VerifyToken", syms)
+
+    def test_rust_import_extractor_and_symbols(self) -> None:
+        self.create_file("Cargo.toml", '[package]\nname = "demo"\n')
+        self.create_file("src/auth/mod.rs", "pub struct TokenGuard;\npub fn validate_claims() -> bool { true }\n")
+        lib = self.create_file("src/lib.rs", "mod auth;\nuse crate::auth::validate_claims;\npub fn boot() {}\n")
+        cfg = brain.BrainConfig()
+        imps = brain.extract_file_imports(lib, self.project_root, cfg)
+        self.assertEqual(imps, ["file:src/auth/mod.rs"])
+        syms = brain.extract_file_symbols(self.project_root / "src/auth/mod.rs")
+        self.assertIn("TokenGuard", syms)
+        self.assertIn("validate_claims", syms)
+
+    def test_java_import_extractor_and_symbols(self) -> None:
+        svc = self.create_file(
+            "src/main/java/com/acme/auth/JwtService.java",
+            "package com.acme.auth;\npublic class JwtService {\n  public boolean verifyToken(String t) { return true; }\n}\n",
+        )
+        ctrl = self.create_file(
+            "src/main/java/com/acme/api/AuthController.java",
+            "package com.acme.api;\nimport java.util.List;\nimport com.acme.auth.JwtService;\npublic class AuthController {}\n",
+        )
+        cfg = brain.BrainConfig()
+        imps = brain.extract_file_imports(ctrl, self.project_root, cfg)
+        self.assertEqual(imps, ["file:src/main/java/com/acme/auth/JwtService.java"])
+        syms = brain.extract_file_symbols(svc)
+        self.assertIn("JwtService", syms)
+        self.assertIn("verifyToken", syms)
+
+    def test_csharp_import_extractor_and_symbols(self) -> None:
+        repo = self.create_file(
+            "src/MyApp/Billing/InvoiceRepo.cs",
+            "namespace MyApp.Billing;\npublic class InvoiceRepo {\n  public int CountInvoices() { return 0; }\n}\n",
+        )
+        api = self.create_file(
+            "src/MyApp/Api/BillingEndpoint.cs",
+            "using System;\nusing MyApp.Billing;\npublic class BillingEndpoint {}\n",
+        )
+        cfg = brain.BrainConfig()
+        imps = brain.extract_file_imports(api, self.project_root, cfg)
+        self.assertEqual(imps, ["file:src/MyApp/Billing/InvoiceRepo.cs"])
+        syms = brain.extract_file_symbols(repo)
+        self.assertIn("InvoiceRepo", syms)
+        self.assertIn("CountInvoices", syms)
+
+    def test_symbol_extraction_python_jsts_md_manifest(self) -> None:
+        py_f = self.create_file("svc.py", "ACCESS_TTL = 900\nclass OrderStateMachine:\n    def transition(self): pass\n")
+        ts_f = self.create_file("jwt.ts", "export interface JwtClaims { sub: string; }\nexport function verifyJwtToken() {}\n")
+        md_f = self.create_file("guide.md", "# Auth Architecture\n\n## Token Rotation\n")
+        pkg_f = self.create_file("package.json", '{"name": "commerce-core", "scripts": {"test": "vitest"}}')
+
+        self.assertIn("OrderStateMachine", brain.extract_file_symbols(py_f))
+        self.assertIn("transition", brain.extract_file_symbols(py_f))
+        self.assertIn("ACCESS_TTL", brain.extract_file_symbols(py_f))
+        self.assertIn("JwtClaims", brain.extract_file_symbols(ts_f))
+        self.assertIn("verifyJwtToken", brain.extract_file_symbols(ts_f))
+        self.assertIn("Auth Architecture", brain.extract_file_symbols(md_f))
+        self.assertIn("commerce-core", brain.extract_file_symbols(pkg_f))
+
+
+# ============================================================================
+# 16. v2.0 AUTO-SUMMARY, PROJECT DESCRIPTION & DIGEST TESTS
+# ============================================================================
+
+class TestSummaryAndDigestV2(BaseBrainTestCase):
+    """Tests for clean auto-summaries, HTML-free README descriptions, and superseded digest filtering."""
+
+    def test_generate_file_summary_avoids_boilerplate_and_html(self) -> None:
+        f_py = self.create_file("future_mod.py", "# -*- coding: utf-8 -*-\nfrom __future__ import annotations\n\nclass BillingEngine:\n    pass\n")
+        f_html = self.create_file("login.html", "<!DOCTYPE html>\n<html><head><title>Login Portal</title></head><body><h1>Sign In</h1></body></html>\n")
+        f_php = self.create_file("bridge.php", "<?php\nfunction handle_webhook() { return true; }\n")
+        f_json = self.create_file("config.json", '{\n  "timeoutMs": 3000,\n  "retries": 2\n}\n')
+        f_readme = self.create_file(
+            "README.md",
+            '<p align="center">\n  <img src="hero.png" width="100%">\n</p>\n\n'
+            '[![Build](https://img.shields.io/badge/build-ok-green)](https://ci.example.com)\n\n'
+            '# DemoApp\n\nDemoApp provides distributed billing orchestration across services.\n',
+        )
+
+        s_py = brain.generate_file_summary(f_py)
+        s_html = brain.generate_file_summary(f_html)
+        s_php = brain.generate_file_summary(f_php)
+        s_json = brain.generate_file_summary(f_json)
+        s_desc = brain.infer_project_description(self.project_root)
+
+        self.assertNotIn("coding:", s_py)
+        self.assertNotIn("from __future__", s_py)
+        self.assertIn("BillingEngine", s_py)
+        self.assertFalse(s_html.lower().startswith("<!doctype"))
+        self.assertIn("Login Portal", s_html)
+        self.assertFalse(s_php.startswith("<?php"))
+        self.assertIn("handle_webhook", s_php)
+        self.assertNotEqual(s_json.strip(), "{")
+        self.assertNotIn("<img", s_desc.lower())
+        self.assertNotIn("<p", s_desc.lower())
+        self.assertIn("distributed billing orchestration", s_desc)
+
+    def test_digest_excludes_superseded_decisions_and_adds_open_bugs_and_health(self) -> None:
+        self.run_cli("init", "--skip-bootstrap")
+        d_old = brain.Node(id="decision:old", type="decision", title="Old SQLite", summary="Legacy DB", status="superseded")
+        d_new = brain.Node(id="decision:new", type="decision", title="New Postgres", summary="Modern DB", status="active")
+        b_open = brain.Node(id="bug:open1", type="bug", title="Pool Leak", summary="Connection leak on retry", status="active")
+        f_dead = brain.Node(id="file:deleted.py", type="file", title="deleted.py", path="deleted.py", status="superseded", needs_summary=True)
+        self.storage.append_nodes([d_old, d_new, b_open, f_dead])
+
+        self.run_cli("digest")
+        idx = self.storage.index_path.read_text(encoding="utf-8")
+        self.assertIn("## Brain Health", idx)
+        self.assertIn("## Open Bugs", idx)
+        self.assertIn("Pool Leak", idx)
+        self.assertIn("decision:new", idx)
+        self.assertNotIn("decision:old", idx)
+        self.assertNotIn("file:deleted.py", idx)
+
+    def test_digest_caps_1000_stale_nodes_cleanly_within_budget(self) -> None:
+        nodes = {
+            f"file:m_{i:04d}.py": brain.Node(
+                id=f"file:m_{i:04d}.py", type="file", title=f"m_{i:04d}.py",
+                path=f"m_{i:04d}.py", summary=f"Summary {i}", status="stale", needs_summary=True,
+            )
+            for i in range(1000)
+        }
+        content = brain.generate_index_content(self.project_root, brain.BrainConfig(), nodes, [])
+        self.assertLessEqual(len(content), brain.MAX_INDEX_CHARACTERS)
+        self.assertIn("... and", content)
+
+    def test_init_instruction_docs_have_clean_summary_and_needs_summary_false(self) -> None:
+        self.create_file("src/app.py", '"""Main entrypoint."""\npass\n')
+        res = self.run_cli("init", "--json")
+        self.assertEqual(res.returncode, 0)
+        nodes = self.storage.read_nodes()
+        for doc_id in ("file:AGENTS.md", "file:GEMINI.md", "file:.github/copilot-instructions.md"):
+            self.assertIn(doc_id, nodes)
+            self.assertFalse(nodes[doc_id].needs_summary)
+            self.assertTrue(bool(nodes[doc_id].summary))
+
+
+# ============================================================================
+# 17. v2.0 HYBRID BM25 RETRIEVAL & STRICT BUDGET TESTS
+# ============================================================================
+
+class TestQueryV2(BaseBrainTestCase):
+    """Tests for identifier-aware BM25, hub damping, anti-substring traps, and strict budgets."""
+
+    def test_symbol_and_camelcase_lookup(self) -> None:
+        n1 = brain.Node(
+            id="file:src/auth/jwt_verifier.ts", type="file", title="jwt_verifier.ts",
+            path="src/auth/jwt_verifier.ts", summary="Token verification helper.",
+            symbols=["verifyJwtToken", "JwtClaims"],
+        )
+        n2 = brain.Node(
+            id="file:src/auth/session.ts", type="file", title="session.ts",
+            path="src/auth/session.ts", summary="Session helper.",
+            symbols=["createSession"],
+        )
+        engine = brain.GraphQueryEngine({n1.id: n1, n2.id: n2}, [])
+        res = engine.query("verifyJwtToken")
+        self.assertEqual(res[0][0].id, n1.id)
+
+    def test_path_disambiguated_lookup(self) -> None:
+        n_auth = brain.Node(id="file:src/auth/index.ts", type="file", title="index.ts", path="src/auth/index.ts", summary="Exports auth.")
+        n_bill = brain.Node(id="file:src/billing/index.ts", type="file", title="index.ts", path="src/billing/index.ts", summary="Exports invoices.")
+        engine = brain.GraphQueryEngine({n_auth.id: n_auth, n_bill.id: n_bill}, [])
+        res = engine.query("billing index")
+        self.assertEqual(res[0][0].id, n_bill.id)
+
+    def test_no_substring_false_positives_and_stopword_filtering(self) -> None:
+        n_real = brain.Node(id="file:src/auth/identity.py", type="file", title="identity.py", path="src/auth/identity.py", summary="Issues auth id claims.")
+        n_trap1 = brain.Node(id="file:src/catalog/media_grid.tsx", type="file", title="media_grid.tsx", path="src/catalog/media_grid.tsx", summary="Responsive media grid layout.")
+        n_trap2 = brain.Node(id="file:src/content/author.py", type="file", title="author.py", path="src/content/author.py", summary="Author profile bio.")
+        n_trap3 = brain.Node(id="file:src/media/slideshow_networks.ts", type="file", title="slideshow_networks.ts", path="src/media/slideshow_networks.ts", summary="Carousel workflows across networks.")
+        engine = brain.GraphQueryEngine(
+            {n.id: n for n in (n_real, n_trap1, n_trap2, n_trap3)},
+            [],
+        )
+        ids_id = [r[0].id for r in engine.query("id auth")]
+        self.assertIn(n_real.id, ids_id)
+        self.assertNotIn(n_trap1.id, ids_id)
+        self.assertNotIn(n_trap2.id, ids_id)
+
+        ids_sw = [r[0].id for r in engine.query("how auth works")]
+        self.assertNotIn(n_trap3.id, ids_sw)
+
+    def test_hub_degree_damping_prevents_utility_hijack(self) -> None:
+        hub = brain.Node(id="file:src/shared/utils.ts", type="file", title="utils.ts", path="src/shared/utils.ts", summary="Generic string helpers.")
+        nodes: Dict[str, brain.Node] = {hub.id: hub}
+        edges: List[brain.Edge] = []
+        for i in range(40):
+            nid = f"file:src/checkout/mod_{i:02d}.ts"
+            nodes[nid] = brain.Node(id=nid, type="file", title=f"mod_{i:02d}.ts", path=f"src/checkout/mod_{i:02d}.ts", summary="Checkout discount logic.")
+            edges.append(brain.Edge(src=nid, dst=hub.id, type="imports"))
+
+        engine = brain.GraphQueryEngine(nodes, edges)
+        top3 = [r[0].id for r in engine.query("checkout discount", max_depth=1)[:3]]
+        self.assertNotIn(hub.id, top3)
+
+    def test_superseded_excluded_from_bfs_adjacency(self) -> None:
+        seed = brain.Node(id="concept:seed", type="concept", title="SeedTarget", summary="Exact seed.")
+        old = brain.Node(id="decision:old", type="decision", title="Old", summary="Old", status="superseded")
+        isolated_via_old = brain.Node(id="concept:behind_old", type="concept", title="Hidden", summary="Connected only through superseded.")
+        edges = [
+            brain.Edge(src=seed.id, dst=old.id, type="relates_to"),
+            brain.Edge(src=old.id, dst=isolated_via_old.id, type="relates_to"),
+        ]
+        engine = brain.GraphQueryEngine({seed.id: seed, old.id: old, isolated_via_old.id: isolated_via_old}, edges)
+        ids = [r[0].id for r in engine.query("SeedTarget", max_depth=2)]
+        self.assertEqual(ids, [seed.id])
+
+    def test_strict_token_budget_enforcement_json_and_plain(self) -> None:
+        self.run_cli("init", "--skip-bootstrap")
+        hub = brain.Node(id="file:src/hub.py", type="file", title="hub.py", path="src/hub.py", summary="Auth hub core.", symbols=["verifyHub"])
+        nodes_to_add = [hub]
+        edges_to_add: List[brain.Edge] = []
+        for i in range(60):
+            nid = f"file:src/caller_{i:02d}.py"
+            nodes_to_add.append(brain.Node(id=nid, type="file", title=f"caller_{i:02d}.py", path=f"src/caller_{i:02d}.py", summary="Auth caller module."))
+            edges_to_add.append(brain.Edge(src=nid, dst=hub.id, type="imports"))
+        self.storage.append_nodes(nodes_to_add)
+        self.storage.append_edges(edges_to_add)
+
+        for budget in (300, 500, 1500):
+            res_j = self.run_cli("query", "Auth", "--depth", "1", "--budget", str(budget), "--json")
+            self.assertEqual(res_j.returncode, 0)
+            self.assertLessEqual(len(res_j.stdout.strip()), budget * 4)
+            data = json.loads(res_j.stdout)
+            self.assertIn("estimated_tokens", data["retrieval"])
+            self.assertGreaterEqual(len(data["results"]), 1)
+
+            res_p = self.run_cli("query", "Auth", "--depth", "1", "--budget", str(budget))
+            self.assertEqual(res_p.returncode, 0)
+            self.assertLessEqual(len(res_p.stdout.strip()), budget * 4)
+
+
+# ============================================================================
+# 18. v2.0 COMMANDS, VALIDATION, ERGONOMICS & SERVER API TESTS
+# ============================================================================
+
+class TestCommandsAndServerV2(BaseBrainTestCase):
+    """Tests for wake, context, batch, resolve, lint --fix, CLI fixes, and /api/graph."""
+
+    def test_init_cross_drive_relpath_fallback(self) -> None:
+        ns = argparse.Namespace(root=str(self.project_root), dry_run=False, no_instruction_injection=False, skip_bootstrap=True, agent="all", json=False)
+        with mock.patch("os.path.relpath", side_effect=ValueError("path is on mount 'C:', start on mount 'D:'")):
+            with mock.patch.object(Path, "relative_to", side_effect=ValueError("not relative")):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = brain.cmd_init(ns)
+        self.assertEqual(rc, 0)
+        self.assertTrue((self.project_root / ".brain" / "config.json").is_file())
+        self.assertIn(".brain/.cache.json", (self.project_root / ".gitignore").read_text(encoding="utf-8"))
+
+    def test_normalize_argv_preserves_flag_values(self) -> None:
+        norm = brain._normalize_argv([
+            "note", "--type", "task", "--title", "Handle --json flag",
+            "--summary", "Parse --root safely", "--json",
+        ])
+        self.assertEqual(norm[0], "--json")
+        parser = brain.build_cli_parser()
+        args = parser.parse_args(norm)
+        self.assertTrue(args.json)
+        self.assertEqual(args.title, "Handle --json flag")
+        self.assertEqual(args.summary, "Parse --root safely")
+
+    def test_note_same_second_collision_tags_and_raw_link(self) -> None:
+        self.create_file("src/app.py", '"""Main app."""\npass\n')
+        self.run_cli("init", "--no-instruction-injection")
+
+        r1 = json.loads(self.run_cli(
+            "note", "--type", "task", "--title", "Audit Token Flow",
+            "--summary", "First audit", "--link", "src/app.py:relates_to", "--tags", "auth,security", "--json",
+        ).stdout)
+        r2 = json.loads(self.run_cli(
+            "note", "--type", "task", "--title", "Audit Token Flow",
+            "--summary", "Second audit", "--link", "src/app.py:relates_to", "--json",
+        ).stdout)
+        self.assertNotEqual(r1["node"]["id"], r2["node"]["id"])
+        self.assertEqual(r1["created_edges"][0]["dst"], "file:src/app.py")
+        self.assertEqual(r1["node"]["tags"], ["auth", "security"])
+
+        # Missing file: typo target fails cleanly
+        bad = self.run_cli(
+            "note", "--type", "decision", "--title", "Bad Link",
+            "--summary", "Typo target", "--link", "file:does_not_exist_xyz.py:implements",
+        )
+        self.assertNotEqual(bad.returncode, 0)
+
+    def test_touch_deleted_prefix_strip_and_import_diff(self) -> None:
+        self.create_file("a.py", "A = 1\n")
+        self.create_file("b.py", "B = 2\n")
+        c = self.create_file("c.py", "import a\n")
+        self.run_cli("init", "--no-instruction-injection")
+
+        # Edit c.py imports from a -> b and pass file: prefix to touch
+        c.write_text("import b\n", encoding="utf-8")
+        res_t = json.loads(self.run_cli("touch", "file:c.py", "--summary", "Switched to b", "--tags", "core", "--json").stdout)
+        self.assertEqual(res_t["node"]["id"], "file:c.py")
+        self.assertEqual(res_t["node"]["tags"], ["core"])
+        imps = [e.dst for e in self.storage.read_edges() if e.src == "file:c.py" and e.type == "imports"]
+        self.assertEqual(imps, ["file:b.py"])
+
+        # Delete c.py and run touch -> must mark superseded with sha1=None and prune imports
+        c.unlink()
+        res_d = json.loads(self.run_cli("touch", "c.py", "--summary", "Removed module", "--json").stdout)
+        self.assertEqual(res_d["node"]["status"], "superseded")
+        self.assertIsNone(res_d["node"]["sha1"])
+        imps_after = [e.dst for e in self.storage.read_edges() if e.src == "file:c.py" and e.type == "imports"]
+        self.assertEqual(imps_after, [])
+
+        # Dotfiles and dot-directories (.github/...) must preserve leading dots on touch and --link
+        self.create_file(".github/copilot-instructions.md", "# Copilot\n")
+        res_dot = json.loads(self.run_cli(
+            "touch", ".github/copilot-instructions.md",
+            "--summary", "Copilot instructions", "--link", ".gitignore:relates_to", "--json",
+        ).stdout)
+        self.assertEqual(res_dot["node"]["id"], "file:.github/copilot-instructions.md")
+        self.assertEqual(res_dot["created_edges"][0]["dst"], "file:.gitignore")
+
+    def test_resolve_command(self) -> None:
+        self.run_cli("init", "--no-instruction-injection", "--skip-bootstrap")
+        t = json.loads(self.run_cli(
+            "note", "--type", "task", "--title", "Fix pool", "--summary", "Open", "--json",
+        ).stdout)
+        tid = t["node"]["id"]
+        r = json.loads(self.run_cli(
+            "resolve", tid, "--status", "done", "--summary", "Fixed leak", "--json",
+        ).stdout)
+        self.assertEqual(r["previous_status"], "active")
+        self.assertEqual(r["node"]["status"], "done")
+        self.assertEqual(r["node"]["summary"], "Fixed leak")
+
+    def test_wake_command_plain_and_json(self) -> None:
+        self.create_file("src/auth.py", '"""Auth token verifier."""\ndef verify_token(): pass\n')
+        self.run_cli("init", "--no-instruction-injection")
+        self.run_cli("note", "--type", "bug", "--title", "Token bug", "--summary", "Bypass check", "--link", "file:src/auth.py:caused_by")
+
+        self.create_file("src/extra.py", '"""Extra module."""\nX = 1\n')
+        res_plain = self.run_cli("wake", "auth", "--budget", "1500")
+        self.assertEqual(res_plain.returncode, 0)
+        self.assertIn("# Project Brain Index", res_plain.stdout)
+        self.assertIn("Token bug", res_plain.stdout)
+        self.assertLessEqual(len(res_plain.stdout), 1500 * 4)
+
+        self.create_file("src/extra2.py", '"""Extra 2."""\nY = 2\n')
+        res_json = self.run_cli("wake", "auth", "--budget", "1500", "--json")
+        self.assertEqual(res_json.returncode, 0)
+        data = json.loads(res_json.stdout)
+        self.assertIn("src/extra2.py", data["sync"]["new"])
+        self.assertGreaterEqual(len(data["open_bugs"]), 1)
+        self.assertLessEqual(len(res_json.stdout.strip()), 1500 * 4)
+
+    def test_context_impact_command(self) -> None:
+        self.create_file("core.py", '"""Core util."""\ndef core_fn(): pass\n')
+        self.create_file("service.py", '"""Service."""\nfrom core import core_fn\n')
+        self.create_file("tests/test_core.py", '"""Tests."""\nfrom core import core_fn\n')
+        self.run_cli("init", "--no-instruction-injection")
+        self.run_cli("note", "--type", "decision", "--title", "Core Contract", "--summary", "Stable API", "--link", "file:core.py:implements")
+
+        res = self.run_cli("context", "core.py", "--depth", "2", "--budget", "1500", "--json")
+        self.assertEqual(res.returncode, 0)
+        data = json.loads(res.stdout)
+        self.assertIn("file:service.py", data["downstream_dependents"])
+        self.assertIn("file:tests/test_core.py", data["tests"])
+        self.assertEqual(len(data["decisions"]), 1)
+
+    def test_batch_command_file_and_stdin(self) -> None:
+        self.create_file("a.py", "A = 1\n")
+        self.create_file("b.py", "B = 2\n")
+        self.run_cli("init", "--no-instruction-injection")
+        t = json.loads(self.run_cli("note", "--type", "task", "--title", "T1", "--summary", "Pending", "--json").stdout)
+        tid = t["node"]["id"]
+
+        ops = [
+            {"op": "touch", "path": "a.py", "summary": "Updated A"},
+            {"op": "note", "type": "decision", "title": "Use A", "summary": "Decided A", "link": ["a.py:implements"]},
+            {"op": "link", "src": "b.py", "dst": "a.py", "type": "depends_on"},
+            {"op": "resolve", "id": tid, "status": "done", "summary": "Closed in batch"},
+        ]
+        batch_file = self.project_root / "ops.json"
+        batch_file.write_text(json.dumps(ops), encoding="utf-8")
+        res = self.run_cli("batch", "--input", str(batch_file), "--json")
+        self.assertEqual(res.returncode, 0)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["applied"], 4)
+
+        nodes = self.storage.read_nodes()
+        self.assertEqual(nodes["file:a.py"].summary, "Updated A")
+        self.assertEqual(nodes[tid].status, "done")
+        edges = {(e.src, e.dst, e.type) for e in self.storage.read_edges()}
+        self.assertIn(("file:b.py", "file:a.py", "depends_on"), edges)
+
+        # Also test stdin JSONL batch via subprocess
+        jsonl_ops = json.dumps({"op": "unlink", "src": "file:b.py", "dst": "file:a.py", "type": "depends_on"}) + "\n"
+        proc = subprocess.run(
+            [PYTHON_EXE, str(BRAIN_PY), "--root", str(self.project_root), "--json", "batch"],
+            input=jsonl_ops,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(proc.returncode, 0)
+        edges_after = {(e.src, e.dst, e.type) for e in self.storage.read_edges()}
+        self.assertNotIn(("file:b.py", "file:a.py", "depends_on"), edges_after)
+
+    def test_lint_fix_repairs_dangling_duplicates_and_empty_summaries(self) -> None:
+        self.create_file("a.py", '"""Module A."""\nA = 1\n')
+        self.create_file("b.py", '"""Module B."""\nimport a\n')
+        self.run_cli("init", "--no-instruction-injection")
+        # Link generated .gitignore so it is not flagged as an unrelated orphan.
+        self.run_cli("link", "file:.gitignore", "file:a.py", "--type", "relates_to")
+
+        # Duplicate record, empty summary, and dangling edge
+        self.storage.append_node(brain.Node(id="file:a.py", type="file", title="a.py", path="a.py", summary=""))
+        self.storage.append_edge(brain.Edge(src="file:b.py", dst="file:ghost.py", type="imports"))
+
+        res = self.run_cli("lint", "--fix", "--json")
+        self.assertEqual(res.returncode, 0)
+        data = json.loads(res.stdout)
+        self.assertTrue(data["clean"])
+        self.assertGreaterEqual(data["fixed"]["pruned_dangling_edges"], 1)
+        self.assertGreaterEqual(data["fixed"]["backfilled_summaries"], 1)
+
+    def test_serve_api_graph_pagination_since_and_security(self) -> None:
+        self.run_cli("init", "--no-instruction-injection", "--skip-bootstrap")
+        nodes = [
+            brain.Node(id=f"concept:n{i:03d}", type="concept", title=f"Node {i}", summary=f"Sum {i}")
+            for i in range(130)
+        ]
+        # Cross-page edge from n005 (page 1) -> n120 (page 2 if limit=100)
+        edges = [brain.Edge(src="concept:n005", dst="concept:n120", type="relates_to")]
+        self.storage.append_nodes(nodes)
+        self.storage.append_edges(edges)
+
+        brain.BrainViewerHandler.storage = self.storage
+        brain.BrainViewerHandler.skill_dir = brain.find_skill_dir()
+        brain.BrainViewerHandler._graph_cache = None
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), brain.BrainViewerHandler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # 1. Default limit=500 returns all 130 nodes without 100 truncation
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/graph", timeout=5) as resp:
+                self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                g_def = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(len(g_def["nodes"]), 130)
+            self.assertFalse(g_def["has_more"])
+            self.assertIsNone(g_def["next_offset"])
+
+            # 2. Pagination preserves cross-page edge on src page
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/graph?limit=100&offset=0", timeout=5) as resp:
+                g_p1 = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(len(g_p1["nodes"]), 100)
+            self.assertTrue(g_p1["has_more"])
+            self.assertEqual(g_p1["next_offset"], 100)
+            self.assertEqual(len(g_p1["edges"]), 1)
+
+            # 3. Future epoch_ms ?since= returns 0 nodes (fixes ISO vs epoch comparison bug)
+            future_ms = int((time.time() + 86400) * 1000)
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/graph?since={future_ms}", timeout=5) as resp:
+                g_fut = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(g_fut["nodes"], [])
+            self.assertEqual(g_fut["edges"], [])
+
+            # 4. Incremental ?since= includes newly unlinked deleted_edges
+            since_before_unlink = g_def["timestamp"]
+            time.sleep(0.02)
+            self.storage.append_edge(brain.Edge(src="concept:n005", dst="concept:n120", type="relates_to", weight=0.0, deleted=True))
+            q_since = urllib.parse.quote(since_before_unlink)
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/graph?since={q_since}", timeout=5) as resp:
+                g_inc = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(len(g_inc["deleted_edges"]), 1)
+            self.assertEqual(g_inc["deleted_edges"][0]["src"], "concept:n005")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        # Verify EMBEDDED_VIEWER_HTML avoids innerHTML XSS interpolation
+        self.assertNotIn(".innerHTML", brain.EMBEDDED_VIEWER_HTML)
+        self.assertIn("textContent", brain.EMBEDDED_VIEWER_HTML)
+
+    def test_known_files_cached_import_resolution(self) -> None:
+        self.create_file("dep.py", "X = 1\n")
+        app = self.create_file("app.py", "import dep\n")
+        self.create_file("ui.ts", "export const U = 1;\n")
+        idx = self.create_file("index.ts", "import { U } from './ui';\n")
+        known = {"dep.py", "app.py", "ui.ts", "index.ts"}
+        self.assertEqual(brain.PythonImportExtractor.extract(app, self.project_root, known_files=known), ["file:dep.py"])
+        self.assertEqual(brain.JsTsImportExtractor.extract(idx, self.project_root, known_files=known), ["file:ui.ts"])
+
+    def test_sync_stat_cache_populates_and_catches_same_size_edit(self) -> None:
+        f = self.create_file("cfg.py", "VAL = 1\n")
+        self.run_cli("init", "--no-instruction-injection")
+        self.run_cli("sync")
+        cache = self.storage.load_cache()
+        self.assertIsNotNone(cache)
+        self.assertIn("cfg.py", cache.get("file_stats", {}))
+
+        time.sleep(0.03)
+        f.write_text("VAL = 2\n", encoding="utf-8")
+        res = json.loads(self.run_cli("sync", "--json").stdout)
+        self.assertIn("cfg.py", res["stale"])
+
+    def test_should_skip_huge_and_binary_files(self) -> None:
+        big = self.create_file("dump.log", "x")
+        self.assertTrue(brain.should_skip_source_file(big, size=brain.MAX_TEXT_FILE_BYTES + 1))
+        self.assertTrue(brain.should_skip_source_file(self.create_file("pic.jpg", "abc")))
+
+    def test_query_edge_prioritization_and_deterministic_order(self) -> None:
+        hub = brain.Node(id="file:target.py", type="file", title="target.py", path="target.py", summary="Target file")
+        imp_n = brain.Node(id="file:imp.py", type="file", title="imp.py", path="imp.py", summary="Imp")
+        bug_n = brain.Node(id="bug:1", type="bug", title="Crash bug", summary="Bug on target")
+        nodes = {hub.id: hub, imp_n.id: imp_n, bug_n.id: bug_n}
+        edges = [
+            brain.Edge(src=hub.id, dst=imp_n.id, type="imports"),
+            brain.Edge(src=bug_n.id, dst=hub.id, type="caused_by"),
+        ]
+        engine = brain.GraphQueryEngine(nodes, edges)
+        res1 = engine.query("file:target.py", token_budget=200)
+        res2 = engine.query("file:target.py", token_budget=200)
+        self.assertEqual([r[0].id for r in res1], [r[0].id for r in res2])
+        if res1[0][2]:
+            self.assertEqual(res1[0][2][0].type, "caused_by")
+
+    def test_query_snake_case_compound_vs_subtoken_damping(self) -> None:
+        target = brain.Node(
+            id="file:src/billing/payout.py", type="file", title="payout.py", path="src/billing/payout.py",
+            summary="Handles instant payout.", symbols=["check_capture_override"],
+        )
+        neighbor = brain.Node(
+            id="file:src/ledger/settlement.py", type="file", title="settlement.py", path="src/ledger/settlement.py",
+            summary="Commits ledger outbox entry.", symbols=["apply_idempotent_entry"],
+        )
+        noise = brain.Node(
+            id="file:src/auth/mfa.py", type="file", title="mfa.py", path="src/auth/mfa.py",
+            summary="MFA verification.", symbols=["run_check"],
+        )
+        edge = brain.Edge(src=target.id, dst=neighbor.id, type="imports")
+        engine = brain.GraphQueryEngine({target.id: target, neighbor.id: neighbor, noise.id: noise}, [edge])
+        ids = [r[0].id for r in engine.query("check_capture_override payout", max_depth=1)]
+        self.assertEqual(ids[0], target.id)
+        self.assertLess(ids.index(neighbor.id), ids.index(noise.id))
+
+    def test_context_alias_impact_and_budget_cap(self) -> None:
+        self.create_file("base.py", '"""Base."""\nX = 1\n')
+        self.create_file("user.py", '"""User."""\nimport base\n')
+        self.run_cli("init", "--no-instruction-injection")
+        res = self.run_cli("impact", "base.py", "--budget", "300")
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("user.py", res.stdout)
+        self.assertLessEqual(len(res.stdout), 300 * 4)
+
+    def test_wake_alias_brief_without_query(self) -> None:
+        self.create_file("main.py", '"""Main."""\npass\n')
+        self.run_cli("init", "--no-instruction-injection")
+        res = self.run_cli("brief", "--budget", "1200")
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("# Project Brain Index", res.stdout)
+        self.assertLessEqual(len(res.stdout), 1200 * 4)
+
+    def test_batch_atomic_rollback_on_validation_error(self) -> None:
+        self.create_file("ok.py", "X = 1\n")
+        self.run_cli("init", "--no-instruction-injection")
+        ops = [
+            {"op": "touch", "path": "ok.py", "summary": "Should rollback"},
+            {"op": "resolve", "id": "task:nonexistent-999", "status": "done"},
+        ]
+        bf = self.project_root / "bad_batch.json"
+        bf.write_text(json.dumps(ops), encoding="utf-8")
+        res = self.run_cli("batch", "--file", str(bf))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertNotEqual(self.storage.read_nodes()["file:ok.py"].summary, "Should rollback")
+
+    def test_default_agent_block_matches_asset_file_byte_for_byte(self) -> None:
+        asset_path = BRAIN_PY.parent.parent / "assets" / "agent-block.md"
+        asset_text = asset_path.read_text(encoding="utf-8").strip()
+        self.assertEqual(brain.DEFAULT_AGENT_BLOCK.strip(), asset_text)
+
+    def test_serve_api_graph_epoch_seconds_node_filter_and_stats(self) -> None:
+        self.run_cli("init", "--no-instruction-injection", "--skip-bootstrap")
+        n1 = brain.Node(id="concept:a", type="concept", title="A", summary="Node A")
+        n2 = brain.Node(id="concept:b", type="concept", title="B", summary="Node B")
+        n3 = brain.Node(id="concept:c", type="concept", title="C", summary="Node C")
+        self.storage.append_nodes([n1, n2, n3])
+        self.storage.append_edge(brain.Edge(src="concept:a", dst="concept:b", type="relates_to"))
+
+        brain.BrainViewerHandler.storage = self.storage
+        brain.BrainViewerHandler.skill_dir = brain.find_skill_dir()
+        brain.BrainViewerHandler._graph_cache = None
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), brain.BrainViewerHandler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            future_sec = int(time.time() + 3600)
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/graph?since={future_sec}", timeout=5) as resp:
+                g_sec = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(g_sec["nodes"], [])
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/graph?node_id=concept:a&depth=1", timeout=5) as resp:
+                g_sub = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual({n["id"] for n in g_sub["nodes"]}, {"concept:a", "concept:b"})
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/stats", timeout=5) as resp:
+                stats = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(stats["total_nodes"], 3)
+            self.assertEqual(stats["total_edges"], 1)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_exact_id_fast_path_and_structural_tie_breaker(self) -> None:
+        seed = brain.Node(
+            id="file:core/service.py", type="file", title="service.py",
+            path="core/service.py", summary="Core service handler.", symbols=["run_service"],
+        )
+        hop1 = brain.Node(id="file:core/repo.py", type="file", title="repo.py", path="core/repo.py", summary="Repository")
+        hop2 = brain.Node(id="file:core/db.py", type="file", title="db.py", path="core/db.py", summary="Database driver")
+        noise = {
+            f"file:filler/f{i}.py": brain.Node(
+                id=f"file:filler/f{i}.py", type="file", title=f"f{i}.py",
+                path=f"filler/f{i}.py", summary="Unrelated filler service module",
+            )
+            for i in range(40)
+        }
+        nodes = {seed.id: seed, hop1.id: hop1, hop2.id: hop2, **noise}
+        edges = [
+            brain.Edge(src=seed.id, dst=hop1.id, type="imports"),
+            brain.Edge(src=hop1.id, dst=hop2.id, type="imports"),
+        ]
+        engine = brain.GraphQueryEngine(nodes, edges)
+        results = engine.query("FILE:core/service.py", max_depth=None)
+        res_ids = [r[0].id for r in results]
+        self.assertEqual(res_ids[0], seed.id)
+        self.assertIn(hop1.id, res_ids)
+        self.assertNotIn(hop2.id, res_ids)
+        self.assertEqual(engine.last_depth, 1)
+        # Exact-ID fast path must only tokenize seed + 1-hop neighbors, not all 40+ unrelated nodes
+        self.assertEqual(set(engine._field_cache.keys()), {seed.id, hop1.id})
+
+        # Gentle structural tie-breaker prefers rich module with symbols + edge over bare filler
+        bare = brain.Node(id="file:aaa_bare.py", type="file", title="Widget Alpha", path="aaa_bare.py", summary="Handles widget processing")
+        rich = brain.Node(
+            id="file:zzz_rich.py", type="file", title="Widget Alpha", path="zzz_rich.py",
+            summary="Handles widget processing", symbols=["process_widget"],
+        )
+        dep = brain.Node(id="file:dep.py", type="file", title="dep.py", path="dep.py", summary="Dep")
+        tie_engine = brain.GraphQueryEngine(
+            {bare.id: bare, rich.id: rich, dep.id: dep},
+            [brain.Edge(src=rich.id, dst=dep.id, type="imports")],
+        )
+        tie_res = tie_engine.query("Widget Alpha", max_depth=1)
+        self.assertEqual(tie_res[0][0].id, rich.id)
+
+    def test_lint_exempts_non_code_orphans_but_catches_code_and_concept_orphans(self) -> None:
+        self.run_cli("init", "--skip-bootstrap")
+        non_code_paths = [
+            "docs/guide.md", "notes.txt", "README.rst", "package.json", "ci.yml",
+            "config.yaml", "pyproject.toml", "settings.ini", "app.cfg", "nginx.conf",
+            "app.env", "data.csv", "schema.sql", "styles.css", "theme.scss",
+            "base.less", "logo.svg", "manifest.xml", "custom.lock", ".gitignore",
+            ".editorconfig", "LICENSE", "Makefile", "Dockerfile",
+            "AGENTS.md", "GEMINI.md", ".github/copilot-instructions.md",
+        ]
+        nodes = [
+            brain.Node(
+                id=f"file:{p}", type="file", title=Path(p).name,
+                path=p, summary=f"Standalone non-code file {p}",
+            )
+            for p in non_code_paths
+        ]
+        self.storage.append_nodes(nodes)
+        res_clean = self.run_cli("lint", "--json")
+        self.assertEqual(res_clean.returncode, 0, res_clean.stdout)
+        self.assertTrue(json.loads(res_clean.stdout)["clean"])
+
+        # Code files and non-file concepts must still trigger orphan_node
+        self.storage.append_nodes([
+            brain.Node(id="file:src/orphan.py", type="file", title="orphan.py", path="src/orphan.py", summary="Orphan Python file"),
+            brain.Node(id="concept:isolated", type="concept", title="Isolated Concept", summary="Unlinked concept"),
+        ])
+        res_dirty = self.run_cli("lint", "--json")
+        self.assertNotEqual(res_dirty.returncode, 0)
+        orphan_ids = {iss["id"] for iss in json.loads(res_dirty.stdout)["issues"] if iss["type"] == "orphan_node"}
+        self.assertEqual(orphan_ids, {"file:src/orphan.py", "concept:isolated"})
+
+    def test_lint_caps_per_issue_type_unless_verbose_and_compact_cli_text(self) -> None:
+        self.run_cli("init", "--no-instruction-injection", "--skip-bootstrap")
+        orphans = [
+            brain.Node(
+                id=f"file:src/m{i:02d}.py", type="file", title=f"m{i:02d}.py",
+                path=f"src/m{i:02d}.py", summary=f"Module {i}", symbols=[f"fn_{i:02d}"],
+            )
+            for i in range(15)
+        ]
+        self.storage.append_nodes(orphans)
+
+        res_capped = self.run_cli("lint")
+        self.assertNotEqual(res_capped.returncode, 0)
+        self.assertNotIn("====", res_capped.stdout)
+        self.assertIn("and 5 more (use --json or --verbose)", res_capped.stdout)
+        self.assertEqual(res_capped.stdout.count("[orphan_node]"), 10)
+
+        res_verb = self.run_cli("lint", "--verbose")
+        self.assertEqual(res_verb.stdout.count("[orphan_node]"), 15)
+        self.assertNotIn("and 5 more", res_verb.stdout)
+
+        # Compact plain-text query & context omit ==== lines and include key signals
+        res_q = self.run_cli("query", "fn_00", "--budget", "300")
+        self.assertEqual(res_q.returncode, 0)
+        self.assertNotIn("====", res_q.stdout)
+        self.assertIn("syms:fn_00", res_q.stdout)
+        self.assertLessEqual(len(res_q.stdout.strip()), 300 * 4)
+
+        res_ctx = self.run_cli("context", "src/m00.py", "--budget", "300")
+        self.assertEqual(res_ctx.returncode, 0)
+        self.assertNotIn("====", res_ctx.stdout)
+        self.assertIn("Syms: fn_00", res_ctx.stdout)
+        self.assertLessEqual(len(res_ctx.stdout.strip()), 300 * 4)
 
 
 # ============================================================================

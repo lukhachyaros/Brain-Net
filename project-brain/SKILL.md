@@ -1,6 +1,6 @@
 ---
 name: project-brain
-description: Persistent graph memory for the current project. Use at the start of any session in a project, before reading or searching the codebase, after creating/editing/deleting files, and after design decisions or bug findings. Avoids re-reading the whole repo by keeping summarized nodes and links in .brain/.
+description: Persistent graph memory for the current project. Use at the start of any session in a project, before reading or searching the codebase, after creating/editing/deleting files, and after design decisions or bug findings. Avoids re-reading the whole repo by keeping summarized nodes, extracted symbols, and links in .brain/.
 ---
 
 # Project Brain
@@ -8,27 +8,27 @@ description: Persistent graph memory for the current project. Use at the start o
 Run all commands from the project root. `BRAIN` = `python <this-skill-dir>/scripts/brain.py`.
 
 ## Bootstrap
-If `.brain/` does not exist: run `BRAIN init`. Initialization is one-shot bootstrap: it injects the persistent instructions, scans the project, and generates `.brain/INDEX.md`. Summarize nodes flagged `needs_summary` with `BRAIN touch <path> --summary "..." --link ...`.
-After bootstrap, do not ask the user to invoke this skill again; the injected instructions apply to later sessions in this project.
+If `.brain/` does not exist, run `BRAIN init`: it injects agent instructions, scans files/symbols/imports, and writes `.brain/INDEX.md`. Summarize `needs_summary` files via `BRAIN batch` or `BRAIN touch <path> --summary "..." --link ...`. After bootstrap, injected instructions stay active across sessions—do not ask the user to invoke this skill again.
 
-The runtime skill package is intentionally small: `SKILL.md`, `scripts/brain.py`, `assets/agent-block.md`, and `assets/viewer.html`. Do not copy README, documentation images, or test files into a consumer project.
+Keep the runtime skill package slim: copy only `SKILL.md`, `scripts/brain.py`, `assets/agent-block.md`, and `assets/viewer.html` (never copy README, `docs/` images, or `tests/` into consumer projects).
 
 ## Every session
-1. `BRAIN sync`. Read `.brain/INDEX.md` once, then only the files listed as stale/new. Do not run memory retrieval for every chat message.
-2. Never scan or read the whole repo.
+1. Run `BRAIN wake "<task>" --budget 1800` (1-call stat-cached sync, compact brief, and task subgraph). Read `.brain/INDEX.md` directly only if running without a task query or when flagged stale.
+2. Never scan or read the entire repository.
 
 ## While working
-- For a task, locate context with `BRAIN query "<keywords>" --depth 0 --budget 2000` before opening files. `--depth 0` adapts exploration to match quality; `--budget` caps retrieval. Open a real file only if its node is stale or the summary is insufficient.
-- After every file create/edit/delete: `BRAIN touch <path> --summary "<1-2 sentences>" --link <node_id>[:edge_type]`.
-- After every design decision, bug, or change of direction: `BRAIN note --type decision|bug|thought|task --title ... --summary ... --link ...`. A decision replacing an older one uses `supersedes`.
-- Every thought/decision node must link to at least one file or concept node.
+- **Locate context first:** run `BRAIN query "<keywords>" --budget 1500` before opening raw files, and `BRAIN context <path_or_id>` before editing shared/core files (shows symbols, upstream/downstream deps, tests, and governing decisions/bugs). Open a raw file only when stale or missing details.
+- **Batch updates:** prefer `BRAIN batch` (JSON ops via `--input <file>` or stdin) to run `touch`, `note`, `link`, `unlink`, and `resolve` in one lock/write cycle.
+- **File create/edit/delete:** `BRAIN touch <path> --summary "<1-2 sentences>" [--link <node_id>[:edge_type]]` (auto-refreshes symbols/imports and marks missing files `superseded`).
+- **Decisions, bugs, thoughts, tasks:** `BRAIN note --type decision|bug|thought|task --title "..." --summary "..." --link <node_id>[:edge_type]`. `thought` and `decision` require `--link`; replacing a decision requires `--link <old_id>:supersedes`.
+- **Resolve items:** `BRAIN resolve <node_id> [--status done|superseded|active] [--summary "..."]`.
 
 ## End of session
-`BRAIN lint`, fix reported issues, then `BRAIN digest`.
+`BRAIN lint --fix`, resolve any remaining issues, then `BRAIN digest`.
 
 ## Viewer
-`BRAIN serve` and open http://127.0.0.1:8765 when the user wants to see the graph.
+`BRAIN serve` and open `http://127.0.0.1:8765` to explore the interactive graph, symbols, and 1-hop/2-hop focus.
 
 ## Rules
-- Never hand-edit `.brain/nodes.jsonl` or `.brain/edges.jsonl`.
-- Use `--json` when parsing output.
+- Never hand-edit `.brain/nodes.jsonl`, `.brain/edges.jsonl`, or `.brain/.cache.json`.
+- Use `--json` for structured output (strict `--budget` applies to both text and JSON).

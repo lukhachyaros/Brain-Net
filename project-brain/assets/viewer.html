@@ -115,10 +115,15 @@
     .status-badge.status-superseded { opacity: 0.6; }
     .status-badge.status-done { color: var(--success); border-color: var(--success); }
     .detail-section-title { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-dim); margin-bottom: 6px; }
+    .detail-section-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
     .detail-text { font-size: 13px; color: var(--text-main); line-height: 1.5; word-break: break-word; }
     .detail-summary-box { background: var(--bg-surface); border-left: 3px solid var(--accent); padding: 10px 12px; border-radius: 0 var(--radius-md) var(--radius-md) 0; font-size: 12.5px; line-height: 1.5; }
+    .summary-badge { font-size: 10px; padding: 1px 7px; border-radius: var(--radius-pill); }
+    .summary-badge.summary-auto { background: rgba(245, 158, 11, 0.14); color: var(--warning); border: 1px solid rgba(245, 158, 11, 0.4); }
+    .summary-badge.summary-agent { background: rgba(34, 197, 94, 0.14); color: var(--success); border: 1px solid rgba(34, 197, 94, 0.4); }
     .tags-container { display: flex; flex-wrap: wrap; gap: 4px; }
     .tag-chip { background: var(--bg-surface); border: 1px solid var(--border-subtle); padding: 2px 8px; border-radius: var(--radius-pill); font-size: 11px; color: var(--text-muted); }
+    .symbol-chip { background: var(--accent-subtle); border: 1px solid var(--border-subtle); padding: 2px 7px; border-radius: var(--radius-sm); font-family: var(--font-mono); font-size: 11px; color: var(--accent); }
     .edges-list { display: flex; flex-direction: column; gap: 6px; }
     .edge-item { display: flex; align-items: center; justify-content: space-between; background: var(--bg-surface); border: 1px solid var(--border-subtle); padding: 6px 10px; border-radius: var(--radius-md); cursor: pointer; transition: all 0.15s ease; font-size: 12px; }
     .edge-item:hover { background: var(--bg-surface-hover); border-color: var(--accent); transform: translateX(2px); }
@@ -126,6 +131,7 @@
     .edge-item-title { font-weight: 500; color: var(--text-main); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .edge-item-type { font-size: 10px; font-weight: 600; color: var(--text-dim); text-transform: uppercase; }
     .detail-actions { display: flex; gap: 8px; padding-top: 8px; border-top: 1px solid var(--border-subtle); }
+    .detail-actions .btn { padding: 0 8px; font-size: 12px; }
     footer { z-index: 20; display: flex; align-items: center; padding: 8px 16px; gap: 16px; background: var(--bg-panel); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); border-top: 1px solid var(--border-subtle); box-shadow: 0 -2px 10px rgba(0, 0, 0, 0.15); }
     .timeline-playback { display: flex; align-items: center; gap: 6px; }
     .timeline-slider-wrapper { flex: 1; display: flex; flex-direction: column; gap: 2px; }
@@ -163,7 +169,7 @@
           <span class="search-icon">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
           </span>
-          <input type="text" id="search-input" class="search-input" placeholder="Search by ID, title, summary, tags..." autocomplete="off" spellcheck="false" />
+          <input type="text" id="search-input" class="search-input" placeholder="Search by ID, title, symbols, summary, tags..." autocomplete="off" spellcheck="false" />
           <button id="search-clear" class="search-clear-btn" title="Clear search">✕</button>
           <span class="search-kbd-hint">/</span>
         </div>
@@ -295,7 +301,7 @@
       activeTagFilter: '', activeAgentFilter: '', searchQuery: '',
       filteredNodeIds: new Set(), matchingSearchIds: new Set(),
       selectedNode: null, selectedEdge: null,
-      focusedNeighborhoodNodeId: null, focusedNeighborhoodSet: null,
+      focusedNeighborhoodNodeId: null, focusedNeighborhoodHops: 2, focusedNeighborhoodSet: null,
       hoveredNode: null, hoveredEdge: null,
       timeRange: { min: 0, max: Date.now() }, timelineValue: 100, timelineCutoff: Date.now(),
       isTimelinePlaying: false, timelinePlaySpeed: 0.25,
@@ -307,7 +313,7 @@
         velocityDecay: 0.90, idealDistance: 70, repulsionStrength: 4500,
         centeringStrength: 0.0035, gridCellSize: 140, frameCount: 0
       },
-      lastPollTimestamp: null, pollIntervalMs: 1500, isPollingActive: true, pollTimer: null,
+      lastPollTimestamp: null, isFetching: false, pollIntervalMs: 1500, isPollingActive: true, pollTimer: null,
       theme: 'dark', devicePixelRatio: window.devicePixelRatio || 1
     };
 
@@ -444,6 +450,34 @@
       els.btnFitView.addEventListener('click', fitGraphToView);
       els.btnReheat.addEventListener('click', () => reheatSimulation(0.6));
       els.detailCloseBtn.addEventListener('click', closeDetailPanel);
+      els.detailContent.addEventListener('click', (e) => {
+        const copyEl = e.target.closest('[data-copy]');
+        if (copyEl) {
+          copyToClipboard(copyEl.dataset.copy || '');
+          return;
+        }
+        const focusEl = e.target.closest('[data-focus-id]');
+        if (focusEl) {
+          focusNodeById(focusEl.dataset.focusId);
+          return;
+        }
+        const hopEl = e.target.closest('[data-focus-hop]');
+        if (hopEl) {
+          const hops = parseInt(hopEl.dataset.focusHop, 10) || 2;
+          const nodeId = hopEl.dataset.nodeId;
+          if (nodeId) toggleNeighborhoodFocus(nodeId, hops);
+          return;
+        }
+        const pinEl = e.target.closest('[data-pin-id]');
+        if (pinEl) {
+          const node = state.nodeMap.get(pinEl.dataset.pinId);
+          if (node) {
+            node.pinned = !node.pinned;
+            openDetailPanelWithNode(node);
+          }
+          return;
+        }
+      });
       els.btnShortcuts.addEventListener('click', () => els.modalShortcuts.classList.add('open'));
       els.modalShortcutsClose.addEventListener('click', () => els.modalShortcuts.classList.remove('open'));
       els.modalShortcutsOk.addEventListener('click', () => els.modalShortcuts.classList.remove('open'));
@@ -564,12 +598,23 @@
       const hitNode = findNodeAt(coords.worldX, coords.worldY);
       if (hitNode) {
         hitNode.pinned = false; // double click to unpin per requirements
-        toggleNeighborhoodFocus(hitNode.id);
+        if (state.focusedNeighborhoodNodeId === hitNode.id) {
+          state.focusedNeighborhoodNodeId = null;
+          state.focusedNeighborhoodSet = null;
+          if (state.selectedNode && state.selectedNode.id === hitNode.id && els.detailPanel.classList.contains('open')) {
+            openDetailPanelWithNode(state.selectedNode);
+          }
+        } else {
+          toggleNeighborhoodFocus(hitNode.id, state.focusedNeighborhoodHops || 2);
+        }
       } else {
         if (state.focusedNeighborhoodNodeId) {
           state.focusedNeighborhoodNodeId = null;
           state.focusedNeighborhoodSet = null;
           applyFilters();
+          if (state.selectedNode && els.detailPanel.classList.contains('open')) {
+            openDetailPanelWithNode(state.selectedNode);
+          }
         }
       }
     }
@@ -606,7 +651,10 @@
         state.transform.zoom = newZoom;
       }
     }
-    function onTouchEnd(e) { onMouseUp(e); }
+    function onTouchEnd(e) {
+      const touch = e.changedTouches && e.changedTouches[0] ? e.changedTouches[0] : e;
+      onMouseUp(touch);
+    }
 
     function findNodeAt(worldX, worldY) {
       for (let i = state.nodes.length - 1; i >= 0; i--) {
@@ -691,18 +739,28 @@
 
     function updateTooltipPosition(screenX, screenY) { els.tooltip.style.left = `${screenX}px`; els.tooltip.style.top = `${screenY}px`; }
     function hideTooltip() { els.tooltip.style.display = 'none'; }
-    function toggleNeighborhoodFocus(nodeId) {
-      if (state.focusedNeighborhoodNodeId === nodeId) { state.focusedNeighborhoodNodeId = null; state.focusedNeighborhoodSet = null; }
-      else { state.focusedNeighborhoodNodeId = nodeId; state.focusedNeighborhoodSet = computeNeighborhoodDepth2(nodeId); }
+    function toggleNeighborhoodFocus(nodeId, hops = 2) {
+      const targetHops = hops === 1 ? 1 : 2;
+      if (state.focusedNeighborhoodNodeId === nodeId && state.focusedNeighborhoodHops === targetHops) {
+        state.focusedNeighborhoodNodeId = null;
+        state.focusedNeighborhoodSet = null;
+      } else {
+        state.focusedNeighborhoodNodeId = nodeId;
+        state.focusedNeighborhoodHops = targetHops;
+        state.focusedNeighborhoodSet = computeNeighborhood(nodeId, targetHops);
+      }
+      if (state.selectedNode && state.selectedNode.id === nodeId && els.detailPanel.classList.contains('open')) {
+        openDetailPanelWithNode(state.selectedNode);
+      }
     }
 
-    function computeNeighborhoodDepth2(startNodeId) {
+    function computeNeighborhood(startNodeId, maxDepth = 2) {
       const set = new Set([startNodeId]);
       const queue = [{ id: startNodeId, depth: 0 }];
       const visited = new Set([startNodeId]);
       while (queue.length > 0) {
         const { id, depth } = queue.shift();
-        if (depth >= 2) continue;
+        if (depth >= maxDepth) continue;
         const node = state.nodeMap.get(id);
         if (!node) continue;
         (node.outgoingEdges || []).forEach(edge => {
@@ -727,18 +785,32 @@
     function selectEdge(edge) { state.selectedEdge = edge; state.selectedNode = null; openDetailPanelWithEdge(edge); }
     function deselectAll() { if (state.selectedNode || state.selectedEdge) { state.selectedNode = null; state.selectedEdge = null; closeDetailPanel(); } }
 
-        function openDetailPanelWithNode(node) {
+    function openDetailPanelWithNode(node) {
       els.detailPaneTitle.textContent = 'Node Details';
       const createdStr = formatDate(node.created), updatedStr = formatDate(node.updated);
       const typeColor = NODE_COLORS[node.type] || '#888';
-      let html = `<div class="detail-id-box"><span title="${escapeHtml(node.id)}">${escapeHtml(node.id)}</span><button class="copy-btn" onclick="window.__brainViewer.copyText('${escapeHtml(node.id)}')">Copy ID</button></div>
+      const rawSource = (node.summary_source || '').toLowerCase();
+      const isAutoSummary = rawSource === 'auto' || (!rawSource && !!node.needs_summary);
+      const summarySourceLabel = isAutoSummary ? 'Auto' : 'Agent';
+      const summaryBadgeClass = isAutoSummary ? 'summary-auto' : 'summary-agent';
+      const summarySourceTitle = isAutoSummary ? 'Auto-generated structural or docstring summary' : 'Agent-authored summary';
+      const symbols = Array.isArray(node.symbols) ? node.symbols.filter(Boolean) : [];
+      const isFocusedNode = state.focusedNeighborhoodNodeId === node.id;
+      const isFocus1 = isFocusedNode && state.focusedNeighborhoodHops === 1;
+      const isFocus2 = isFocusedNode && state.focusedNeighborhoodHops === 2;
+
+      let html = `<div class="detail-id-box"><span title="${escapeHtml(node.id)}">${escapeHtml(node.id)}</span><button type="button" class="copy-btn" data-copy="${escapeHtml(node.id)}">Copy ID</button></div>
         <div class="badges-row"><span class="badge" style="background:${typeColor}22; color:${typeColor}; border:1px solid ${typeColor}66;">${escapeHtml(node.type)}</span>
           <span class="badge status-badge status-${escapeHtml(node.status || 'active')}">${escapeHtml(node.status || 'active')}</span>
+          <span class="badge summary-badge ${summaryBadgeClass}" title="${escapeHtml(summarySourceTitle)}">${summarySourceLabel}</span>
           ${node.pinned ? `<span class="badge" style="background:var(--accent-subtle); color:var(--accent);">Pinned</span>` : ''}
           ${node.needs_summary ? `<span class="badge" style="background:rgba(239,68,68,0.15); color:var(--danger);">Needs Summary</span>` : ''}</div>
         <div><div class="detail-section-title">Title</div><div class="detail-text" style="font-size:14px; font-weight:600;">${escapeHtml(node.title || '(Untitled)')}</div></div>
-        <div><div class="detail-section-title">Summary</div><div class="detail-summary-box">${escapeHtml(node.summary || 'No summary provided.')}</div></div>`;
-      if (node.path) html += `<div><div class="detail-section-title">Path</div><div class="detail-id-box" style="font-size:11px;"><span>${escapeHtml(node.path)}</span><button class="copy-btn" onclick="window.__brainViewer.copyText('${escapeHtml(node.path)}')">Copy</button></div></div>`;
+        <div><div class="detail-section-title detail-section-row"><span>Summary</span><span class="badge summary-badge ${summaryBadgeClass}">${summarySourceLabel}</span></div><div class="detail-summary-box">${escapeHtml(node.summary || 'No summary provided.')}</div></div>`;
+      if (symbols.length > 0) {
+        html += `<div><div class="detail-section-title">Symbols (${symbols.length})</div><div class="tags-container">${symbols.slice(0, 20).map(s => `<span class="symbol-chip">${escapeHtml(s)}</span>`).join('')}</div></div>`;
+      }
+      if (node.path) html += `<div><div class="detail-section-title">Path</div><div class="detail-id-box" style="font-size:11px;"><span>${escapeHtml(node.path)}</span><button type="button" class="copy-btn" data-copy="${escapeHtml(node.path)}">Copy</button></div></div>`;
       if (node.tags && node.tags.length > 0) html += `<div><div class="detail-section-title">Tags</div><div class="tags-container">${node.tags.map(t => `<span class="tag-chip">#${escapeHtml(t)}</span>`).join('')}</div></div>`;
       html += `<div><div class="detail-section-title">Timestamps</div><div style="font-size:11.5px; color:var(--text-muted); display:flex; flex-direction:column; gap:2px;">
         <div>Created: <strong>${createdStr}</strong></div><div>Updated: <strong>${updatedStr}</strong></div>
@@ -747,27 +819,28 @@
       const incoming = node.incomingEdges || [];
       html += `<div><div class="detail-section-title">Incoming Connections (${incoming.length})</div><div class="edges-list">
         ${incoming.length === 0 ? '<div style="font-size:11px; color:var(--text-dim);">None</div>' : ''}
-        ${incoming.map(e => `<div class="edge-item" onclick="window.__brainViewer.focusNodeById('${escapeHtml(e.src)}')"><div class="edge-item-info"><div class="edge-item-title">${escapeHtml(state.nodeMap.get(e.src)?.title || e.src)}</div><div class="edge-item-type">${escapeHtml(e.type)} ${e.note ? '• ' + escapeHtml(e.note) : ''}</div></div><span style="color:var(--text-dim); font-size:14px;">→</span></div>`).join('')}
+        ${incoming.map(e => `<div class="edge-item" data-focus-id="${escapeHtml(e.src)}"><div class="edge-item-info"><div class="edge-item-title">${escapeHtml(state.nodeMap.get(e.src)?.title || e.src)}</div><div class="edge-item-type">${escapeHtml(e.type)} ${e.note ? '• ' + escapeHtml(e.note) : ''}</div></div><span style="color:var(--text-dim); font-size:14px;">→</span></div>`).join('')}
       </div></div>`;
       const outgoing = node.outgoingEdges || [];
       html += `<div><div class="detail-section-title">Outgoing Connections (${outgoing.length})</div><div class="edges-list">
         ${outgoing.length === 0 ? '<div style="font-size:11px; color:var(--text-dim);">None</div>' : ''}
-        ${outgoing.map(e => `<div class="edge-item" onclick="window.__brainViewer.focusNodeById('${escapeHtml(e.dst)}')"><div class="edge-item-info"><div class="edge-item-title">${escapeHtml(state.nodeMap.get(e.dst)?.title || e.dst)}</div><div class="edge-item-type">${escapeHtml(e.type)} ${e.note ? '• ' + escapeHtml(e.note) : ''}</div></div><span style="color:var(--text-dim); font-size:14px;">→</span></div>`).join('')}
+        ${outgoing.map(e => `<div class="edge-item" data-focus-id="${escapeHtml(e.dst)}"><div class="edge-item-info"><div class="edge-item-title">${escapeHtml(state.nodeMap.get(e.dst)?.title || e.dst)}</div><div class="edge-item-type">${escapeHtml(e.type)} ${e.note ? '• ' + escapeHtml(e.note) : ''}</div></div><span style="color:var(--text-dim); font-size:14px;">→</span></div>`).join('')}
       </div></div>
       <div class="detail-actions">
-        <button class="btn btn-accent" style="flex:1;" onclick="window.__brainViewer.toggleNeighborhoodFocus('${escapeHtml(node.id)}')">${state.focusedNeighborhoodNodeId === node.id ? 'Exit Focus' : 'Focus 2-Hops'}</button>
-        <button class="btn" style="flex:1;" onclick="window.__brainViewer.togglePin('${escapeHtml(node.id)}')">${node.pinned ? 'Unpin' : 'Pin'}</button>
+        <button type="button" class="btn ${isFocus1 ? 'btn-accent' : ''}" style="flex:1;" data-focus-hop="1" data-node-id="${escapeHtml(node.id)}">${isFocus1 ? 'Exit 1-Hop' : 'Focus 1-Hop'}</button>
+        <button type="button" class="btn ${isFocus2 ? 'btn-accent' : ''}" style="flex:1;" data-focus-hop="2" data-node-id="${escapeHtml(node.id)}">${isFocus2 ? 'Exit 2-Hop' : 'Focus 2-Hop'}</button>
+        <button type="button" class="btn" style="flex:1;" data-pin-id="${escapeHtml(node.id)}">${node.pinned ? 'Unpin' : 'Pin'}</button>
       </div>`;
       els.detailContent.innerHTML = html;
       els.detailPanel.classList.add('open');
     }
 
-        function openDetailPanelWithEdge(edge) {
+    function openDetailPanelWithEdge(edge) {
       els.detailPaneTitle.textContent = 'Edge Details';
       const edgeColor = EDGE_COLORS[edge.type] || '#888', createdStr = formatDate(edge.created);
-      let html = `<div class="badges-row"><span class="badge" style="background:${edgeColor}22; color:${edgeColor}; border:1px solid ${edgeColor}66;">${escapeHtml(edge.type)}</span><span class="badge status-badge">Weight: ${edge.weight || 1}</span></div>
-        <div><div class="detail-section-title">Source Node</div><div class="edge-item" onclick="window.__brainViewer.focusNodeById('${escapeHtml(edge.src)}')"><div class="edge-item-info"><div class="edge-item-title">${escapeHtml(state.nodeMap.get(edge.src)?.title || edge.src)}</div><div class="edge-item-type">${escapeHtml(edge.src)}</div></div></div></div>
-        <div><div class="detail-section-title">Destination Node</div><div class="edge-item" onclick="window.__brainViewer.focusNodeById('${escapeHtml(edge.dst)}')"><div class="edge-item-info"><div class="edge-item-title">${escapeHtml(state.nodeMap.get(edge.dst)?.title || edge.dst)}</div><div class="edge-item-type">${escapeHtml(edge.dst)}</div></div></div></div>
+      let html = `<div class="badges-row"><span class="badge" style="background:${edgeColor}22; color:${edgeColor}; border:1px solid ${edgeColor}66;">${escapeHtml(edge.type)}</span><span class="badge status-badge">Weight: ${escapeHtml(String(edge.weight || 1))}</span></div>
+        <div><div class="detail-section-title">Source Node</div><div class="edge-item" data-focus-id="${escapeHtml(edge.src)}"><div class="edge-item-info"><div class="edge-item-title">${escapeHtml(state.nodeMap.get(edge.src)?.title || edge.src)}</div><div class="edge-item-type">${escapeHtml(edge.src)}</div></div></div></div>
+        <div><div class="detail-section-title">Destination Node</div><div class="edge-item" data-focus-id="${escapeHtml(edge.dst)}"><div class="edge-item-info"><div class="edge-item-title">${escapeHtml(state.nodeMap.get(edge.dst)?.title || edge.dst)}</div><div class="edge-item-type">${escapeHtml(edge.dst)}</div></div></div></div>
         ${edge.note ? `<div><div class="detail-section-title">Note</div><div class="detail-summary-box">${escapeHtml(edge.note)}</div></div>` : ''}
         <div><div class="detail-section-title">Created</div><div style="font-size:12px; color:var(--text-muted);">${createdStr}</div></div>`;
       els.detailContent.innerHTML = html;
@@ -778,7 +851,7 @@
       els.detailPanel.classList.remove('open');
     }
 
-    function applyFilters() {
+    function applyFilters(shouldReheat = true) {
       state.filteredNodeIds.clear();
       state.matchingSearchIds.clear();
       const query = state.searchQuery;
@@ -799,13 +872,14 @@
           const mTitle = (node.title || '').toLowerCase().includes(query);
           const mSummary = (node.summary || '').toLowerCase().includes(query);
           const mTags = (node.tags || []).some(t => t.toLowerCase().includes(query));
-          if (mId || mTitle || mSummary || mTags) {
+          const mSymbols = (node.symbols || []).some(s => String(s).toLowerCase().includes(query));
+          if (mId || mTitle || mSummary || mTags || mSymbols) {
             state.matchingSearchIds.add(node.id);
           }
         }
       }
       updateStatsBadge();
-      reheatSimulation(0.2);
+      if (shouldReheat) reheatSimulation(0.2);
     }
 
     function isNodeVisible(node) {
@@ -1202,20 +1276,70 @@
     }
 
     async function fetchGraphData(isIncremental = false) {
-      const url = isIncremental && state.lastPollTimestamp
-        ? `/api/graph?since=${encodeURIComponent(state.lastPollTimestamp)}`
-        : `/api/graph`;
+      if (state.isFetching) return;
+      state.isFetching = true;
       try {
-        const res = await fetch(url);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
+        const limit = 1000;
+        let offset = 0;
+        const combinedNodes = [];
+        const combinedEdges = [];
+        const combinedDeletedEdges = [];
+        const seenEdgeKeys = new Set();
+        let serverTimestamp = null;
+        let pageCount = 0;
+
+        while (pageCount < 1000) {
+          pageCount++;
+          const params = new URLSearchParams();
+          params.set('limit', String(limit));
+          params.set('offset', String(offset));
+          if (isIncremental && state.lastPollTimestamp) {
+            params.set('since', String(state.lastPollTimestamp));
+          }
+          const res = await fetch(`/api/graph?${params.toString()}`);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          if (!serverTimestamp && data.timestamp) serverTimestamp = data.timestamp;
+
+          const pageNodes = Array.isArray(data.nodes) ? data.nodes : [];
+          const pageEdges = Array.isArray(data.edges) ? data.edges : [];
+          const pageDeletedEdges = Array.isArray(data.deleted_edges) ? data.deleted_edges : [];
+
+          for (let i = 0; i < pageNodes.length; i++) combinedNodes.push(pageNodes[i]);
+          for (let i = 0; i < pageEdges.length; i++) {
+            const e = pageEdges[i];
+            if (!e || !e.src || !e.dst) continue;
+            const key = `${e.src}->${e.dst}:${e.type || 'relates_to'}`;
+            if (!seenEdgeKeys.has(key)) {
+              seenEdgeKeys.add(key);
+              combinedEdges.push(e);
+            }
+          }
+          for (let i = 0; i < pageDeletedEdges.length; i++) combinedDeletedEdges.push(pageDeletedEdges[i]);
+
+          const total = typeof data.total === 'number' ? data.total : combinedNodes.length;
+          offset += pageNodes.length;
+          const hasMore = data.has_more === true || (pageNodes.length > 0 && offset < total);
+          if (!hasMore || pageNodes.length === 0) break;
+        }
+
         setLiveStatus(true);
-        processIncomingGraphData(data, isIncremental);
+        processIncomingGraphData(
+          {
+            nodes: combinedNodes,
+            edges: combinedEdges,
+            deleted_edges: combinedDeletedEdges,
+            timestamp: serverTimestamp
+          },
+          isIncremental
+        );
       } catch (err) {
         setLiveStatus(false, 'Offline / Demo');
         if (state.nodes.length === 0) {
           els.emptyState.style.display = 'block';
         }
+      } finally {
+        state.isFetching = false;
       }
     }
 
@@ -1224,34 +1348,97 @@
       els.liveText.textContent = isOnline ? 'Live' : text;
     }
 
+    function arraysEqual(a, b) {
+      if (a === b) return true;
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return false;
+      }
+      return true;
+    }
+
     function processIncomingGraphData(data, isIncremental) {
-      if (!data || (!data.nodes && !data.edges)) return;
-      const incomingNodes = data.nodes || [];
-      const incomingEdges = data.edges || [];
+      if (!data || (!data.nodes && !data.edges && !data.deleted_edges)) return;
+      const incomingNodes = Array.isArray(data.nodes) ? data.nodes : [];
+      const incomingEdges = Array.isArray(data.edges) ? data.edges : [];
+      const deletedEdges = Array.isArray(data.deleted_edges) ? data.deleted_edges : [];
+
+      if (data.timestamp && typeof data.timestamp === 'string') {
+        state.lastPollTimestamp = data.timestamp;
+      }
+
       if (incomingNodes.length === 0 && state.nodes.length === 0) {
         els.emptyState.style.display = 'block';
         return;
       }
       els.emptyState.style.display = 'none';
-      let latestTs = state.lastPollTimestamp || 0;
+
+      let latestMs = normalizeTimestamp(state.lastPollTimestamp) || 0;
       let hasNewOrUpdated = false;
+
+      if (!isIncremental) {
+        const incomingNodeIds = new Set();
+        const incomingEdgeKeys = new Set();
+        for (let i = 0; i < incomingNodes.length; i++) {
+          if (incomingNodes[i] && incomingNodes[i].id) incomingNodeIds.add(incomingNodes[i].id);
+        }
+        for (let i = 0; i < incomingEdges.length; i++) {
+          const e = incomingEdges[i];
+          if (e && e.src && e.dst && !e.deleted) {
+            incomingEdgeKeys.add(`${e.src}->${e.dst}:${e.type || 'relates_to'}`);
+          }
+        }
+        const prevNodeLen = state.nodes.length;
+        const prevEdgeLen = state.edges.length;
+        state.nodes = state.nodes.filter(n => {
+          if (incomingNodeIds.has(n.id)) return true;
+          state.nodeMap.delete(n.id);
+          return false;
+        });
+        state.edges = state.edges.filter(e => {
+          if (incomingEdgeKeys.has(e.id)) return true;
+          state.edgeMap.delete(e.id);
+          return false;
+        });
+        if (state.nodes.length !== prevNodeLen || state.edges.length !== prevEdgeLen) {
+          hasNewOrUpdated = true;
+        }
+      }
+
       for (let i = 0; i < incomingNodes.length; i++) {
         const raw = incomingNodes[i];
-        if (!raw.id) continue;
+        if (!raw || !raw.id) continue;
         const createdTs = normalizeTimestamp(raw.created);
         const updatedTs = normalizeTimestamp(raw.updated);
         const maxNodeTs = Math.max(createdTs || 0, updatedTs || 0);
-        if (maxNodeTs > latestTs) latestTs = maxNodeTs;
+        if (maxNodeTs > latestMs) latestMs = maxNodeTs;
+        const nextTags = Array.isArray(raw.tags) ? raw.tags : (raw.tags ? [raw.tags] : []);
+        const nextSymbols = Array.isArray(raw.symbols) ? raw.symbols : [];
         let existing = state.nodeMap.get(raw.id);
         if (existing) {
           let changed = false;
-          ['type', 'title', 'summary', 'path', 'sha1', 'status', 'needs_summary', 'agent', 'session_id'].forEach(k => {
+          ['type', 'title', 'summary', 'summary_source', 'path', 'sha1', 'status', 'needs_summary', 'agent', 'session_id'].forEach(k => {
             if (raw[k] !== undefined && raw[k] !== existing[k]) {
               existing[k] = raw[k];
               changed = true;
             }
           });
-          if (raw.tags) existing.tags = Array.isArray(raw.tags) ? raw.tags : [raw.tags];
+          if (createdTs && createdTs !== existing.created) {
+            existing.created = createdTs;
+            changed = true;
+          }
+          if (updatedTs && updatedTs !== existing.updated) {
+            existing.updated = updatedTs;
+            changed = true;
+          }
+          if (raw.tags !== undefined && !arraysEqual(existing.tags || [], nextTags)) {
+            existing.tags = nextTags;
+            changed = true;
+          }
+          if (raw.symbols !== undefined && !arraysEqual(existing.symbols || [], nextSymbols)) {
+            existing.symbols = nextSymbols;
+            changed = true;
+          }
           if (changed) {
             existing.pulseStartTime = performance.now();
             hasNewOrUpdated = true;
@@ -1259,8 +1446,9 @@
         } else {
           const newNode = {
             id: raw.id, type: raw.type || 'file', title: raw.title || raw.id,
-            summary: raw.summary || '', path: raw.path || '', sha1: raw.sha1 || '',
-            tags: Array.isArray(raw.tags) ? raw.tags : (raw.tags ? [raw.tags] : []),
+            summary: raw.summary || '', summary_source: raw.summary_source || '',
+            path: raw.path || '', sha1: raw.sha1 || '',
+            tags: nextTags, symbols: nextSymbols,
             status: raw.status || 'active', needs_summary: !!raw.needs_summary,
             created: createdTs, updated: updatedTs || createdTs, agent: raw.agent || '', session_id: raw.session_id || '',
             x: (Math.random() - 0.5) * 300, y: (Math.random() - 0.5) * 300, vx: 0, vy: 0,
@@ -1272,17 +1460,38 @@
           hasNewOrUpdated = true;
         }
       }
+
+      const removedKeys = new Set();
+      for (let i = 0; i < deletedEdges.length; i++) {
+        const d = deletedEdges[i];
+        if (d && d.src && d.dst) {
+          removedKeys.add(`${d.src}->${d.dst}:${d.type || 'relates_to'}`);
+        }
+      }
+
       for (let i = 0; i < incomingEdges.length; i++) {
         const raw = incomingEdges[i];
-        if (!raw.src || !raw.dst) continue;
+        if (!raw || !raw.src || !raw.dst) continue;
         const edgeKey = `${raw.src}->${raw.dst}:${raw.type || 'relates_to'}`;
         const edgeCreated = normalizeTimestamp(raw.created);
-        if (edgeCreated && edgeCreated > latestTs) latestTs = edgeCreated;
+        if (edgeCreated && edgeCreated > latestMs) latestMs = edgeCreated;
+        if (raw.deleted === true) {
+          removedKeys.add(edgeKey);
+          continue;
+        }
+        const nextWeight = typeof raw.weight === 'number' ? raw.weight : 1.0;
+        const nextNote = raw.note || '';
         let existingEdge = state.edgeMap.get(edgeKey);
-        if (!existingEdge) {
+        if (existingEdge) {
+          if (existingEdge.weight !== nextWeight || existingEdge.note !== nextNote) {
+            existingEdge.weight = nextWeight;
+            existingEdge.note = nextNote;
+            hasNewOrUpdated = true;
+          }
+        } else {
           const newEdge = {
             id: edgeKey, src: raw.src, dst: raw.dst, type: raw.type || 'relates_to',
-            weight: typeof raw.weight === 'number' ? raw.weight : 1.0, note: raw.note || '',
+            weight: nextWeight, note: nextNote,
             created: edgeCreated || Date.now(), source: state.nodeMap.get(raw.src), target: state.nodeMap.get(raw.dst)
           };
           state.edges.push(newEdge);
@@ -1290,12 +1499,44 @@
           hasNewOrUpdated = true;
         }
       }
-      if (latestTs > 0) state.lastPollTimestamp = latestTs;
-      refreshGraphTopologies();
-      updateFilterSelects();
-      refreshTimeRange();
-      applyFilters();
-      if (hasNewOrUpdated) reheatSimulation(isIncremental ? 0.35 : 0.8);
+
+      if (removedKeys.size > 0) {
+        const prevEdgeCount = state.edges.length;
+        state.edges = state.edges.filter(e => {
+          if (removedKeys.has(e.id)) {
+            state.edgeMap.delete(e.id);
+            return false;
+          }
+          return true;
+        });
+        if (state.edges.length !== prevEdgeCount) hasNewOrUpdated = true;
+      }
+
+      if (!data.timestamp && latestMs > 0) {
+        state.lastPollTimestamp = new Date(latestMs).toISOString();
+      }
+
+      if (!isIncremental || hasNewOrUpdated) {
+        refreshGraphTopologies();
+        if (state.focusedNeighborhoodNodeId) {
+          state.focusedNeighborhoodSet = computeNeighborhood(state.focusedNeighborhoodNodeId, state.focusedNeighborhoodHops);
+        }
+        updateFilterSelects();
+        refreshTimeRange();
+        applyFilters(false);
+        if (hasNewOrUpdated) {
+          reheatSimulation(isIncremental ? 0.35 : 0.8);
+        }
+        if (state.selectedNode && els.detailPanel.classList.contains('open')) {
+          const latestSelected = state.nodeMap.get(state.selectedNode.id);
+          if (latestSelected) {
+            state.selectedNode = latestSelected;
+            openDetailPanelWithNode(latestSelected);
+          }
+        }
+      } else {
+        applyFilters(false);
+      }
       if (!isIncremental && state.nodes.length > 0) setTimeout(fitGraphToView, 200);
     }
 
@@ -1332,12 +1573,39 @@
       updateTimelineCutoff();
     }
 
-        function updateFilterSelects() {
+    function updateFilterSelects() {
       const tags = new Set(), agents = new Set();
-      state.nodes.forEach(n => { (n.tags || []).forEach(t => tags.add(t)); if (n.agent) agents.add(n.agent); });
+      state.nodes.forEach(n => {
+        (n.tags || []).forEach(t => tags.add(t));
+        if (n.agent) agents.add(n.agent);
+      });
       const currentTag = state.activeTagFilter, currentAgent = state.activeAgentFilter;
-      els.filterTagSelect.innerHTML = '<option value="">All Tags</option>' + Array.from(tags).sort().map(t => `<option value="${t}" ${t === currentTag ? 'selected' : ''}>#${t}</option>`).join('');
-      els.filterAgentSelect.innerHTML = '<option value="">All Agents</option>' + Array.from(agents).sort().map(a => `<option value="${a}" ${a === currentAgent ? 'selected' : ''}>${a}</option>`).join('');
+
+      els.filterTagSelect.innerHTML = '';
+      const allTagsOpt = document.createElement('option');
+      allTagsOpt.value = '';
+      allTagsOpt.textContent = 'All Tags';
+      els.filterTagSelect.appendChild(allTagsOpt);
+      Array.from(tags).sort().forEach(t => {
+        const opt = document.createElement('option');
+        opt.value = t;
+        opt.textContent = `#${t}`;
+        if (t === currentTag) opt.selected = true;
+        els.filterTagSelect.appendChild(opt);
+      });
+
+      els.filterAgentSelect.innerHTML = '';
+      const allAgentsOpt = document.createElement('option');
+      allAgentsOpt.value = '';
+      allAgentsOpt.textContent = 'All Agents';
+      els.filterAgentSelect.appendChild(allAgentsOpt);
+      Array.from(agents).sort().forEach(a => {
+        const opt = document.createElement('option');
+        opt.value = a;
+        opt.textContent = a;
+        if (a === currentAgent) opt.selected = true;
+        els.filterAgentSelect.appendChild(opt);
+      });
     }
 
     function updateStatsBadge() {
@@ -1376,19 +1644,19 @@
       const now = Date.now();
       const oneHour = 3600000;
       const sampleFiles = [
-        { id: 'brain.py', type: 'file', title: 'Brain CLI Core', summary: 'Entrypoint CLI for project brain graph commands', tags: ['cli', 'core'], status: 'active' },
-        { id: 'scanner.py', type: 'file', title: 'File Tree Scanner', summary: 'Walks project files and extracts imports & hashes', tags: ['scanner'], status: 'active' },
-        { id: 'storage.py', type: 'file', title: 'JSONL Storage', summary: 'Append-only storage for nodes.jsonl & edges.jsonl', tags: ['storage', 'io'], status: 'active' },
-        { id: 'viewer.html', type: 'file', title: 'Force Graph Viewer', summary: 'Interactive force-directed visualization frontend', tags: ['ui', 'viewer'], status: 'active' },
-        { id: 'digest.py', type: 'file', title: 'Digest Generator', summary: 'Compacts brain graph into INDEX.md summary', tags: ['digest'], status: 'active' },
-        { id: 'mod_graph', type: 'module', title: 'Graph Engine', summary: 'In-memory graph traversals, paths, and neighbors', tags: ['graph'], status: 'active' },
-        { id: 'concept_persist', type: 'concept', title: 'Graph Memory', summary: 'Persistent graph memory across coding sessions', tags: ['architecture'], status: 'active' },
-        { id: 'dec_jsonl', type: 'decision', title: 'Use Append-Only JSONL', summary: 'Adopted JSONL format for concurrent safety and diffing', tags: ['decision', 'storage'], status: 'active' },
-        { id: 'dec_sqlite', type: 'decision', title: 'SQLite Backend', summary: 'Early proposal for sqlite database store', tags: ['decision'], status: 'superseded' },
-        { id: 'thought_indexing', type: 'thought', title: 'LSI Keyword Search', summary: 'Explore TF-IDF or vector embeddings for search', tags: ['search'], status: 'active' },
-        { id: 'task_spatial_grid', type: 'task', title: 'Spatial Grid Layout', summary: 'Implement O(N) spatial grid repulsion for 1000+ nodes', tags: ['perf', 'canvas'], status: 'done' },
-        { id: 'bug_symlink', type: 'bug', title: 'Symlink Recursion', summary: 'Recursive symlinks causing infinite scanner loops', tags: ['scanner', 'bug'], status: 'stale' },
-        { id: 'test_scanner', type: 'test', title: 'Scanner Test Suite', summary: 'Unit tests for Python & JS import extraction', tags: ['test'], status: 'active' }
+        { id: 'brain.py', type: 'file', title: 'Brain CLI Core', summary: 'Entrypoint CLI for project brain graph commands', summary_source: 'manual', symbols: ['BrainStorage', 'GraphQueryEngine', 'cmd_wake', 'cmd_query', 'cmd_batch'], tags: ['cli', 'core'], status: 'active' },
+        { id: 'scanner.py', type: 'file', title: 'File Tree Scanner', summary: 'Walks project files and extracts imports & hashes', summary_source: 'auto', symbols: ['GitIgnoreMatcher', 'walk_project_files', 'extract_file_imports'], tags: ['scanner'], status: 'active' },
+        { id: 'storage.py', type: 'file', title: 'JSONL Storage', summary: 'Append-only storage for nodes.jsonl & edges.jsonl', summary_source: 'manual', symbols: ['FileLock', 'atomic_write_jsonl', 'read_nodes', 'compact'], tags: ['storage', 'io'], status: 'active' },
+        { id: 'viewer.html', type: 'file', title: 'Force Graph Viewer', summary: 'Interactive force-directed visualization frontend', summary_source: 'manual', symbols: ['fetchGraphData', 'stepSimulation', 'openDetailPanelWithNode'], tags: ['ui', 'viewer'], status: 'active' },
+        { id: 'digest.py', type: 'file', title: 'Digest Generator', summary: 'Compacts brain graph into INDEX.md summary', summary_source: 'auto', symbols: ['generate_index_content', 'detect_main_modules'], tags: ['digest'], status: 'active' },
+        { id: 'mod_graph', type: 'module', title: 'Graph Engine', summary: 'In-memory graph traversals, paths, and neighbors', summary_source: 'manual', tags: ['graph'], status: 'active' },
+        { id: 'concept_persist', type: 'concept', title: 'Graph Memory', summary: 'Persistent graph memory across coding sessions', summary_source: 'manual', tags: ['architecture'], status: 'active' },
+        { id: 'dec_jsonl', type: 'decision', title: 'Use Append-Only JSONL', summary: 'Adopted JSONL format for concurrent safety and diffing', summary_source: 'manual', tags: ['decision', 'storage'], status: 'active' },
+        { id: 'dec_sqlite', type: 'decision', title: 'SQLite Backend', summary: 'Early proposal for sqlite database store', summary_source: 'manual', tags: ['decision'], status: 'superseded' },
+        { id: 'thought_indexing', type: 'thought', title: 'BM25 + Graph Search', summary: 'Combine BM25 field scoring with degree-damped BFS', summary_source: 'manual', tags: ['search'], status: 'active' },
+        { id: 'task_spatial_grid', type: 'task', title: 'Spatial Grid Layout', summary: 'Implement O(N) spatial grid repulsion for 1000+ nodes', summary_source: 'manual', tags: ['perf', 'canvas'], status: 'done' },
+        { id: 'bug_symlink', type: 'bug', title: 'Symlink Recursion', summary: 'Recursive symlinks causing infinite scanner loops', summary_source: 'manual', tags: ['scanner', 'bug'], status: 'stale' },
+        { id: 'test_scanner', type: 'test', title: 'Scanner Test Suite', summary: 'Unit tests for polyglot import extraction', summary_source: 'auto', symbols: ['TestImportParsers', 'TestSync', 'TestQuery'], tags: ['test'], status: 'active' }
       ];
       sampleFiles.forEach((f, idx) => {
         demoNodes.push({

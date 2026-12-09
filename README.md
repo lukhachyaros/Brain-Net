@@ -10,7 +10,7 @@
   <a href="#why-project-brain"><img src="https://img.shields.io/badge/Architecture-Graph%20Memory-7928CA?style=for-the-badge&logo=graphql" alt="Graph Memory"></a>
   <a href="#requirements"><img src="https://img.shields.io/badge/Python-3.10%2B%20Stdlib-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+"></a>
   <a href="#dependencies"><img src="https://img.shields.io/badge/Dependencies-Zero%20(No%20Pip)-success?style=for-the-badge" alt="Zero Dependencies"></a>
-  <a href="#tests"><img src="https://img.shields.io/badge/Tests-76%2F76%20Passed-brightgreen?style=for-the-badge" alt="Tests"></a>
+  <a href="#tests"><img src="https://img.shields.io/badge/Tests-126%2F126%20Passed-brightgreen?style=for-the-badge" alt="Tests"></a>
   <a href="#platforms"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blue?style=for-the-badge" alt="Cross-Platform"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge" alt="License: MIT"></a>
 </p>
@@ -25,7 +25,7 @@ Every time an AI coding agent (Antigravity, Codex, Copilot, Claude Code) opens a
   <img src="docs/images/concept-diagram.jpg" alt="Problem vs Solution: Traditional AI Agent vs Project Brain" width="90%">
 </p>
 
-**Project Brain** equips your project with an append-only, Git-friendly knowledge graph stored directly in `.brain/`. The agent summarizes files, links dependencies, and records thoughts & decisions. On subsequent sessions, the agent **never scans the whole repository**: it reads a tiny digest (`INDEX.md`, $\le$ 2,000 tokens) and only inspects files flagged as **stale** or **new**.
+**Project Brain** equips your project with an append-only, Git-friendly knowledge graph stored directly in `.brain/`. In **v2.0**, the engine pairs symbol extraction and stat-cached sync with hybrid BM25 + degree-damped graph retrieval, strict token budgeting, and single-call session startup (`wake`) and batched mutations (`batch`)—eliminating repository re-scans and minimizing per-session prompt overhead.
 
 ---
 
@@ -43,45 +43,48 @@ Curious about how your AI models the structure and design of your project? Run `
 
 ### Viewer Highlights:
 - **100% Self-Contained:** Single HTML file (`assets/viewer.html`), no CDN, no external frameworks, no npm dependencies.
-- **High-Performance Canvas Rendering:** Spatial-grid force-directed simulation capable of smoothly displaying 1,000+ nodes and edges.
-- **Deep Exploration:** Real-time search, multi-type filtering (files, decisions, thoughts, tasks, bugs), timeline playback slider, and neighbor spotlight on double-click.
-- **Live Incremental Polling:** Seamlessly updates within 1.5 seconds when agents record new nodes, without resetting camera position or physics layout.
-- **Adaptive Dark / Light Theme:** Follows system preference with GitHub-inspired styling.
+- **Paginated Large-Graph Canvas:** Automatically paginates `/api/graph` (`limit=1000`) to load 100% of nodes in large repositories (`1,000+` nodes) using an $O(N)$ spatial-grid force simulation.
+- **Deep Exploration:** Real-time search across IDs, titles, **extracted symbols**, summaries, and tags; **Auto** vs **Agent** summary provenance badges; symbol chips; multi-type/status filtering; timeline playback; and **1-hop / 2-hop** neighborhood focus toggling.
+- **Jitter-Free Live Polling:** Incremental ISO-8601 `?since=` polling syncs new or updated nodes and edges every 1.5 seconds without resetting camera position or reheating layout on no-op ticks, with full touch tap support.
+- **XSS-Hardened & Theme-Aware:** Zero inline event handlers, DOM-escaped filter selects, and adaptive dark/light themes.
 
 ---
 
-## 🔄 Core Workflow Pipeline
+## 🔄 Core Workflow & v2.0 Architecture
 
-Project Brain simplifies agent operations into a 4-stage feedback loop:
+Project Brain simplifies agent operations into a compact, token-budgeted feedback loop:
 
 <p align="center">
   <img src="docs/images/workflow-pipeline.jpg" alt="Project Brain Workflow Pipeline: Scan, Sync, Query, Digest" width="95%">
 </p>
 
-1. **`scan`**: Walk project respecting `.gitignore` and parse imports across Python, JS/TS, HTML, and PHP into directed relationships.
-2. **`sync`**: Hash contents against saved SHA1 values. Report **only** files modified or added since last check.
-3. **`query`**: Token-matching with graph-proximity topological boost. Delivers a compact text subgraph so the agent rarely opens raw files.
-4. **`digest`**: Generates a distilled `.brain/INDEX.md` prioritized by degree centrality, recency, open tasks, and active decisions ($\le$ 2,000 tokens).
+1. **`wake` (or `brief`)**: Single-call session start running stat-cached `sync`, compact digest summary, active decisions, open bugs/tasks, and optional task context inside `--budget`.
+2. **`scan` & Language Parsers**: Fast `os.scandir` walk with nested `.gitignore` and noise/lockfile filtering; parses imports and top-level **symbols** across **Python, JS/TS (`.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs`), HTML (`.html`, `.htm`), PHP, Go, Rust, Java, and C#**. Incremental scans emit only changed nodes and prune removed import edges.
+3. **`sync` (Stat-Cached)**: Checks `(mtime_ns, size)` against `.brain/.cache.json` before SHA-1 hashing, resurrects recreated files, refreshes symbols/imports, and outputs **only** stale, new, or deleted paths.
+4. **`query` (BM25 + Degree-Damped Graph Retrieval)**: Splits `camelCase`/`snake_case`/path tokens, filters stopwords, scores fields (`id`/`path`, `symbols`, `title`, `tags`, `summary`) with BM25, excludes superseded nodes from traversal, applies degree-damped BFS proximity boost (`1 / sqrt(degree)`), and strictly enforces `--budget` across both text and `--json`.
+5. **`context` (or `impact`)**: Reverse-dependency blast-radius view surfacing summary, symbols, upstream imports, downstream dependents, covering tests, and governing decisions/bugs/tasks.
+6. **`batch` & `resolve`**: Execute multiple `touch`, `note`, `link`, `unlink`, and `resolve` (`done`/`superseded`/`active`) updates atomically in one lock/write cycle.
+7. **`digest` & `lint --fix`**: Builds `.brain/INDEX.md` ($\le$ 8,000 chars) prioritized by centrality, recency, active decisions (excluding superseded ones), open tasks, and open bugs; `lint --fix` compacts duplicates, prunes dangling edges, and backfills structural auto-summaries.
 
 ---
 
 ## 🚀 Quick Start
 
-### 1. Yêu cầu
+### 1. Requirements
 
-- Python **3.10 trở lên**
-- Không cần `pip install`
-- Chạy các lệnh tại thư mục gốc của dự án
+- Python **3.10 or higher**
+- Zero external dependencies (no `pip install`)
+- Run commands from the target project's root directory
 
-Kiểm tra Python:
+Verify Python:
 
 ```powershell
 python --version
 ```
 
-### 2. Cài đặt skill vào dự án
+### 2. Install the Slim Runtime Skill
 
-Chỉ copy các file runtime. Không copy README package, ảnh trong `docs/`, hoặc test suite:
+Copy only the runtime skill files into your repository (do not copy `README.md`, `docs/`, or `tests/` into consumer projects):
 
 ```text
 my-project/
@@ -92,59 +95,54 @@ my-project/
 │   └── assets/
 │       ├── agent-block.md
 │       └── viewer.html
-└── <mã nguồn dự án>
+└── <your project source>
 ```
 
-Các agent có thể tìm skill tự động ở các vị trí sau:
+Supported auto-discovery directories by agent:
 
-| Agent | Thư mục skill |
+| Agent | Skill Directory |
 |---|---|
 | Antigravity | `.agents/skills/project-brain/` |
-| Codex | `.agents/skills/project-brain/` hoặc `.agent/skills/project-brain/` |
+| Codex | `.agents/skills/project-brain/` or `.agent/skills/project-brain/` |
 | GitHub Copilot | `.github/skills/project-brain/` |
 | Claude Code | `.claude/skills/project-brain/` |
 
-> Với cách dùng đơn giản nhất, giữ `project-brain/` ngay tại thư mục gốc dự án. Không bắt buộc phải copy vào thư mục riêng của từng agent.
+> For the simplest setup, keep `project-brain/` directly at your project root. Cross-drive global installs (e.g., skill on `C:` and repository on `D:`) are also supported on Windows.
 
-Ví dụ sao chép thư mục bằng PowerShell:
+Example installation with PowerShell:
 
 ```powershell
-Copy-Item -Recurse ".\project-brain" "D:\du-an-cua-toi\project-brain"
+Copy-Item -Recurse ".\project-brain" "D:\my-project\project-brain"
 ```
 
-### 3. Khởi tạo Project Brain
+### 3. Initialize Project Brain
 
-Từ thư mục gốc của dự án cần theo dõi, chạy:
+From the root of the repository you want to track, run:
 
 ```powershell
 python project-brain/scripts/brain.py init
 python project-brain/scripts/brain.py doctor
 ```
 
-Sau bước khởi tạo:
+After initialization:
 
-- `init` tự động scan project, tạo graph và generate `INDEX.md`
-- Sau lần chạy đầu tiên, các agent instruction trong dự án tiếp tục tự áp dụng ở các session sau
-- Không cần gọi lại skill cho mỗi lượt chat
+- `init` bootstraps `.brain/`, scans source files/symbols/imports, and generates `.brain/INDEX.md`.
+- Compact v2.0 instructions (~150 tokens) are injected into `AGENTS.md`, `GEMINI.md`, and `.github/copilot-instructions.md` so future sessions apply automatically without re-invoking the skill.
+- `.brain/*.lock` and `.brain/.cache.json` are automatically added to `.gitignore`.
 
-- `.brain/` lưu graph memory của dự án
-- `AGENTS.md`, `GEMINI.md` và `.github/copilot-instructions.md` nhận hướng dẫn vận hành cho agent
-- `INDEX.md` chứa bản tóm tắt được agent đọc ở đầu mỗi phiên làm việc
-- Lock của `.brain/` được tự động loại khỏi Git
-
-Nếu skill được đặt ở thư mục khác, thay đường dẫn tương ứng khi chạy:
+On subsequent sessions, agents start with one command:
 
 ```powershell
-python D:\du-an-cua-toi\.agents\skills\project-brain\scripts\brain.py init
+python project-brain/scripts/brain.py wake "implement auth middleware" --budget 1800
 ```
 
-### 4. Xem graph trực quan
+### 4. Launch the Visual Graph Viewer
 
 ```powershell
 python project-brain/scripts/brain.py serve --port 8765
 ```
 
-Sau đó mở: **http://127.0.0.1:8765**
+Then open **http://127.0.0.1:8765** in your browser.
 
 ---
 
@@ -168,19 +166,39 @@ All commands support the `--json` flag for structured agent consumption and exit
 
 | Command | Description |
 |---|---|
-| `init` | Initialize `.brain/`, `config.json`, and inject idempotent agent rules into documentation files. |
-| `doctor` | Self-diagnostic check: Python version $\ge$ 3.10, file permissions, stale lock detection, marker integrity. |
-| `scan` | Scan project files, generate file nodes, and extract import edges using native AST & regex parsers. |
-| `sync` | Compare stored SHA1 with current disk state; output **only** stale/new/deleted files. |
-| `touch <path> --summary "..."` | Update a file node's summary and mark active with current SHA1 hash. |
-| `note --type <type> --title "..."` | Record a thought, decision, task, or bug linked to existing nodes. |
+| `init` | Initialize `.brain/`, `config.json`, inject compact (~150-token) agent rules, and run bootstrap scan/digest. |
+| `doctor` | Self-diagnostic check: Python version $\ge$ 3.10, permissions, stale lock detection, JSONL syntax, marker integrity. |
+| `wake [query] [--budget 1800]` | Single-call session start (alias `brief`): stat-cached sync + compact brief + optional task query context. |
+| `scan` | Incremental scan respecting nested `.gitignore` and noise/lockfile globs; extracts symbols and import edges across 8 languages. |
+| `sync` | Stat-cached `(mtime_ns, size)` + SHA1 check; resurrects recreated files and emits **only** stale, new, or deleted paths. |
+| `query <keywords>` | Hybrid BM25 + degree-damped graph search (`--depth 0`, `--budget 1500`); strict token caps for text and `--json`. |
+| `context <path_or_id>` | Reverse-dependency blast radius (alias `impact`): symbols, upstream imports, downstream callers, tests, decisions/bugs. |
+| `touch <path> --summary "..."` | Update summary (`--tags`, `--link`), refresh symbols/imports, or mark deleted files `superseded`. |
+| `note --type <type> --title "..."` | Record a `thought`, `decision`, `task`, or `bug` (`thought`/`decision` require `--link`; supports `:supersedes`). |
+| `resolve <node_id>` | Resolve an open `task`, `bug`, or `decision` (`--status done\|superseded\|active`, optional `--summary`). |
+| `batch [--input <file>]` | Execute a JSON array of `touch`, `note`, `link`, `unlink`, and `resolve` actions atomically in one lock/write cycle. |
 | `link <src> <dst> --type <type>` | Create a directed relation edge (`imports`, `depends_on`, `implements`, `tests`, etc.). |
-| `unlink <src> <dst>` | Remove an edge relation between two nodes. |
-| `query <keywords>` | Graph-proximity boosted search; returns compact text subgraph. |
-| `digest` | Compile `.brain/INDEX.md` within strict budget ($\le$ 2,000 tokens $\approx$ 8,000 chars). |
-| `compact` | De-duplicate append-only JSONL logs and rewrite atomically with latest states. |
-| `lint` | Check for orphan nodes, dangling edges, empty summaries, and stale locks. |
-| `serve [--port 8765]` | Start local HTTP server bound exclusively to `127.0.0.1` serving viewer & `/api/graph`. |
+| `unlink <src> <dst>` | Tombstone and remove an edge relation between two nodes. |
+| `digest` | Compile `.brain/INDEX.md` within strict budget ($\le$ 8,000 chars), excluding superseded decisions and surfacing open bugs. |
+| `compact` | Deduplicate append-only JSONL logs, purge deleted edge tombstones, and rewrite atomically. |
+| `lint [--fix] [--verbose]` | Detect code/concept orphan nodes, dangling edges, empty summaries, uncompacted bloat; `--fix` repairs and backfills cleanly. |
+| `serve [--port 8765]` | Start threaded local HTTP server bound to `127.0.0.1` serving the paginated viewer and `/api/graph`. |
+
+---
+
+## 🌐 Supported Language Parsers
+
+| Language | Extensions | Extracted Relationships & Symbols |
+|---|---|---|
+| **Python** | `.py` | AST imports (`import`, relative `from .`), classes, functions, async functions |
+| **JavaScript / TypeScript** | `.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs` | ESM, CommonJS `require`, dynamic `import()`, re-exports, `@/` aliases, functions, classes, interfaces, types |
+| **HTML** | `.html`, `.htm` | `<script src>`, `<link href>`, root-relative static resolution, section headings |
+| **PHP** | `.php` | `include`, `require`, `include_once`, `require_once`, classes, functions |
+| **Go** | `.go` | `import` blocks/specs mapped to local packages, structs, interfaces, functions |
+| **Rust** | `.rs` | `mod` declarations & `use crate::`/`super::`, structs, enums, traits, functions |
+| **Java** | `.java` | Local `import` resolution, classes, interfaces, enums, records |
+| **C#** | `.cs` | `using` directives resolved to local namespaces, classes, interfaces, structs, records |
+| **Markdown & Manifests** | `.md`, `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod` | Section headings, clean project descriptions (skipping HTML/badges), package metadata |
 
 ---
 
@@ -192,24 +210,28 @@ All project state lives inside `.brain/` at the project root:
 .brain/
 ├── nodes.jsonl      # Append-only node records (last-write-wins)
 ├── edges.jsonl      # Append-only edge records
-├── INDEX.md         # Generated digest read by agents at session start
+├── INDEX.md         # Generated digest read at session start (<= 8,000 chars)
 ├── config.json      # Ignore globs, token limits, language parser flags
+├── .cache.json      # Disposable metadata & file-stat cache (gitignored)
 └── *.lock           # Cross-platform atomic file locks (automatically gitignored)
 ```
 
 ### Key Principles:
-- **Git-Friendly:** JSONL records are append-only with stable key ordering, producing clean diffs without merge nightmares.
-- **Concurrency-Safe:** Cross-platform atomic locks (`msvcrt` on Windows, `fcntl` on POSIX) with 60-second stale lock auto-recovery.
+- **Git-Friendly & Non-Cliff Compaction:** JSONL records are append-only with sorted keys; ratio-based auto-compaction avoids full rewrites when active repositories grow past 5,000 nodes.
+- **Concurrency-Safe:** Cross-platform advisory locks (`msvcrt` on Windows, `fcntl` on POSIX) with 60-second stale lock recovery and lock-free-metadata read paths.
 - **Zero Dependencies:** Pure Python 3.10+ standard library (`pathlib`, `ast`, `json`, `hashlib`, `http.server`, `urllib`).
 
 ---
 
 ## 🧪 Testing & Validation
 
-The test suite in `tests/test_brain.py` executes **76 tests across 12 categories** without external test runners:
+The test suite in `tests/test_brain.py` executes **126 tests (76 baseline + 50 v2.0 tests)** without external test runners:
 
 ```bash
 # Run using Python stdlib unittest:
+python -m unittest discover -s tests -v
+
+# Or directly:
 python tests/test_brain.py
 
 # Or with pytest:
@@ -217,13 +239,13 @@ pytest tests/test_brain.py -v
 ```
 
 ```text
-============================= 76 passed in 40.00s =============================
+Ran 126 tests — OK (126 passed, 0 failed, 0 skipped)
 ```
 
-- ✅ **Parsers**: Python AST, JS/TS ESM & CommonJS, HTML tags, PHP includes.
-- ✅ **Concurrency**: Thread-safe atomic file writes and lock contention timeouts.
-- ✅ **Integrity**: Idempotent initialization, orphan detection, and graph-proximity query scoring.
-- ✅ **Integration**: 30-file multi-language simulated project lifecycle verification.
+- ✅ **Parsers**: Python AST, JS/TS (`.js`/`.ts`/`.mjs`/`.cjs`), HTML, PHP, Go, Rust, Java, and C# import + symbol extraction.
+- ✅ **Retrieval & Budgeting**: BM25 field scoring, identifier splitting, stopword filtering, degree-damped hub resistance, and strict `--budget` caps.
+- ✅ **Workflow & Scale**: Stat-cached `sync`, incremental `scan`, `wake`, `context`, `batch`, `resolve`, `lint --fix`, and ratio-based compaction.
+- ✅ **Concurrency & Viewer**: Atomic writes, lock contention timeouts, `/api/graph` ISO `?since=` filtering, and paginated large-graph responses.
 
 ---
 
